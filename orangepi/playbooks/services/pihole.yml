@@ -1,0 +1,134 @@
+---
+- name: Add blocklists to Pi-hole
+  hosts: all
+  become: true
+  vars_files:
+    - ../../secrets.yml
+  tasks:
+    - name: Ensure python3-venv is installed
+      ansible.builtin.apt:
+        name: python3-venv
+        state: present
+      become: true
+
+    - name: Create a virtual environment for Ansible modules
+      ansible.builtin.command:
+        cmd: python3 -m venv /opt/ansible-venv
+        creates: /opt/ansible-venv
+      become: true
+
+    - name: Install pihole6api in the venv
+      ansible.builtin.command:
+        cmd: /opt/ansible-venv/bin/pip install pihole6api
+      become: true
+
+    - name: Set ansible_python_interpreter fact
+      ansible.builtin.set_fact:
+        ansible_python_interpreter: /opt/ansible-venv/bin/python3
+
+    - name: Ensure Pi-hole upstream DNS includes IPv4 servers
+      ansible.builtin.replace:
+          path: '/home/{{ ansible_user }}/pihole/etc-pihole/pihole.toml'
+          regexp: >-
+            upstreams\s*=\s*\[[^\]]*\](\s*###[^\n]*)?
+          replace: >-
+            upstreams = [ "8.8.8.8", "8.8.4.4", "2001:4860:4860:0:0:0:0:8888", "2001:4860:4860:0:0:0:0:8844" ] ### CHANGED, default = []
+      register: pihole_dns_updated
+      failed_when: false
+
+    - name: Ensure Pi-hole listeningMode is ALL (accept queries from WireGuard peers)
+      ansible.builtin.replace:
+          path: '/home/{{ ansible_user }}/pihole/etc-pihole/pihole.toml'
+          regexp: >-
+            listeningMode\s*=\s*"[^"]*"(\s*###[^\n]*)?
+          replace: >-
+            listeningMode = "ALL" ### CHANGED, default = "LOCAL"
+      register: pihole_listening_updated
+      failed_when: false
+
+    - name: Ensure Pi-hole revServers set for LAN conditional forwarding
+      ansible.builtin.replace:
+          path: '/home/{{ ansible_user }}/pihole/etc-pihole/pihole.toml'
+          regexp: >-
+            revServers\s*=\s*\[[^\]]*\]
+          replace: >-
+            revServers = ["true,{{ lan_ip | default('192.168.72.0/24') | regex_replace('\\.[0-9]+$', '.0/24') }},{{ lan_ip | default('192.168.72.1') | regex_replace('\\.[0-9]+$', '.1') }},home"]
+      register: pihole_revservers_updated
+      failed_when: false
+
+    - name: Deploy WireGuard peer hostname mappings (temp location)
+      ansible.builtin.template:
+          src: '../../templates/pihole-custom-hosts.j2'
+          dest: '/tmp/pihole-custom-hosts'
+          mode: '0644'
+
+    - name: Copy WireGuard peer hostname mappings into Pi-hole container
+      ansible.builtin.command:
+          cmd: podman cp /tmp/pihole-custom-hosts pihole:/etc/pihole/hosts/custom.list
+      become: true
+      become_user: '{{ ansible_user }}'
+      register: pihole_hosts_updated
+      changed_when: true
+
+    - name: Reload Pi-hole DNS if config changed
+      ansible.builtin.command:
+          cmd: podman exec pihole pihole reloaddns
+      become: true
+      become_user: '{{ ansible_user }}'
+      when: >-
+        pihole_dns_updated.changed or
+        pihole_listening_updated.changed or
+        pihole_revservers_updated.changed or
+        pihole_hosts_updated.changed
+
+    - name: Set Pi-hole web UI password inside the container
+      ansible.builtin.shell: |
+        podman exec pihole pihole setpassword '{{ pihole_pass }}'
+      register: set_pw_result
+      changed_when: "'password updated' in set_pw_result.stdout or 'password changed' in set_pw_result.stdout"
+      check_mode: false
+      become: true
+      become_user: "{{ ansible_user }}"
+
+    - name: Wait for Pi-hole web UI to be ready
+      ansible.builtin.wait_for:
+        host: "localhost"
+        port: 8080
+        delay: 2
+        timeout: 15
+      become: false
+
+    - name: Add Hagezi Ultimate blocklist
+      sbarbett.pihole.block_list:
+        lists:
+          - address: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/ultimate.txt"
+            state: present
+            comment: "Hagezi Ultimate"
+            groups:
+              - Default
+          - address: "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/tif.txt"
+            state: present
+            comment: "Hagezi TIF"
+            groups:
+              - Default
+        url: "http://localhost:8080"
+        password: "{{ pihole_pass }}"
+      register: block_list_result
+      become: true
+      become_user: "{{ ansible_user }}"
+
+    # - name: Display block list result
+    #   ansible.builtin.debug:
+    #     var: block_list_result
+
+    - name: Update Pi-hole gravity (apply blocklists)
+      ansible.builtin.shell: |
+        podman exec pihole pihole -g
+      register: gravity_update_result
+      changed_when: "'[i] Pi-hole blocking is enabled' in gravity_update_result.stdout"
+      become: true
+      become_user: "{{ ansible_user }}"
+
+    # - name: Display gravity update result
+    #   ansible.builtin.debug:
+    #     var: gravity_update_result

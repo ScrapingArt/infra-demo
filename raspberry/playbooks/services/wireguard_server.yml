@@ -1,0 +1,367 @@
+---
+- name: Configure WireGuard Server (WGDashboard) on Raspberry Pi
+  hosts: raspberry
+  become: true
+  become_user: '{{ ansible_user }}'
+  vars_files:
+    - ../../secrets.yml
+  tasks:
+    - name: Enable IPv4 forwarding on the host (runtime)
+      ansible.posix.sysctl:
+        name: net.ipv4.ip_forward
+        value: '1'
+        state: present
+        reload: true
+        sysctl_file: /etc/sysctl.d/99-wireguard.conf
+      become: true
+      become_user: root
+
+    - name: Wait for WGDashboard to be ready
+      ansible.builtin.uri:
+        url: 'http://localhost:10086'
+        status_code: 200
+      register: wgdashboard_ready
+      until: wgdashboard_ready.status == 200
+      retries: 30
+      delay: 5
+
+    # --- Initial setup (first run only) ---
+
+    - name: Login with default credentials to get session
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/authenticate'
+        method: POST
+        body_format: json
+        body:
+          username: '{{ wgdashboard_initial_user | default("admin") }}'
+          password: '{{ wgdashboard_initial_pass | default("admin") }}'
+          totp: ''
+        status_code: 200
+        return_content: yes
+      register: wgdashboard_default_login
+      failed_when: false
+
+    - name: Extract session cookie from default login response
+      ansible.builtin.set_fact:
+        wgdashboard_session_cookie: "{{ wgdashboard_default_login.cookies.get('session', '') }}"
+      when: wgdashboard_default_login.status == 200
+
+    - name: Complete WGDashboard initial setup (Welcome_Finish) with desired credentials
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/Welcome_Finish'
+        method: POST
+        body_format: json
+        body:
+          username: '{{ wgdashboard_user_rpi }}'
+          newPassword: '{{ wgdashboard_pass_rpi }}'
+          repeatNewPassword: '{{ wgdashboard_pass_rpi }}'
+          enable_totp: false
+        headers:
+          Content-Type: 'application/json'
+          Cookie: "session={{ wgdashboard_session_cookie | default('') }}"
+        status_code: 200
+        return_content: yes
+      when:
+        - wgdashboard_default_login.status == 200
+        - wgdashboard_default_login.json.status | default(false)
+      register: wgdashboard_setup
+      failed_when: false
+
+    # --- Authenticate with real credentials ---
+
+    - name: Login with configured credentials
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/authenticate'
+        method: POST
+        body_format: json
+        body:
+          username: '{{ wgdashboard_user_rpi }}'
+          password: '{{ wgdashboard_pass_rpi }}'
+          totp: ''
+        status_code: 200
+        return_content: yes
+      register: wgdashboard_login
+      failed_when: not (wgdashboard_login.json.status | default(false))
+
+    - name: Detect current public IPv4 address
+      ansible.builtin.shell: curl -4 -s --max-time 10 https://ifconfig.me
+      register: public_ipv4
+      retries: 3
+      delay: 2
+      changed_when: false
+
+    - name: Set public IPv4 fact
+      ansible.builtin.set_fact:
+        rpi_public_ip: '{{ public_ipv4.stdout | trim }}'
+
+    - name: Display detected public IPv4
+      ansible.builtin.debug:
+        msg: 'Detected RPi public IPv4: {{ rpi_public_ip }}'
+
+    # --- wg1 interface management ---
+
+    - name: Get WireGuard configurations
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/getWireguardConfigurations'
+        method: GET
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        status_code: 200
+        return_content: yes
+      register: wg_configs
+
+    - name: Display existing configurations
+      ansible.builtin.debug:
+        msg: "Found {{ wg_configs.json.data | length }} configurations: {{ wg_configs.json.data | map(attribute='Name') | list }}"
+
+    - name: Check wg1 status
+      ansible.builtin.set_fact:
+        wg1_exists: "{{ wg_configs.json.data | selectattr('Name', 'equalto', 'wg1') | list | length > 0 }}"
+        wg1_running: "{{ (wg_configs.json.data | selectattr('Name', 'equalto', 'wg1') | list | first | default({})).get('Status', 'stopped') == 'running' }}"
+
+    - name: Generate WireGuard Private Key for wg1
+      ansible.builtin.shell: wg genkey
+      register: wg1_private_key
+      changed_when: false
+      when: not wg1_exists
+
+    - name: Generate WireGuard Public Key for wg1
+      ansible.builtin.shell: echo '{{ wg1_private_key.stdout }}' | wg pubkey
+      register: wg1_public_key
+      changed_when: false
+      when: not wg1_exists
+
+    - name: Create wg1 configuration if it doesn't exist
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/addWireguardConfiguration'
+        method: POST
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        body_format: json
+        body:
+          ConfigurationName: 'wg1'
+          Address: '10.66.66.1/24'
+          ListenPort: 51821
+          PrivateKey: '{{ wg1_private_key.stdout }}'
+          PublicKey: '{{ wg1_public_key.stdout }}'
+          PresharedKey: ''
+          PostUp: 'iptables -A FORWARD -i %i -j ACCEPT; iptables -t nat -A POSTROUTING -o eth0 -j MASQUERADE'
+          PostDown: 'iptables -D FORWARD -i %i -j ACCEPT; iptables -t nat -D POSTROUTING -o eth0 -j MASQUERADE'
+          Table: ''
+          Protocol: 'wg'
+          Jc: 5
+          Jmin: 49
+          Jmax: 998
+          S1: 17
+          S2: 110
+          H1: 1679747378
+          H2: 1650443043
+          H3: 1974325898
+          H4: 487505032
+        status_code: 200
+        return_content: yes
+      register: wg1_creation
+      when: not wg1_exists
+      failed_when: wg1_creation.status != 200 or not (wg1_creation.json.status | default(false))
+
+    - name: Display wg1 creation result
+      ansible.builtin.debug:
+        var: wg1_creation
+      when: not wg1_exists
+
+    - name: Wait for wg1 configuration to be ready
+      ansible.builtin.pause:
+        seconds: 3
+      when: not wg1_exists
+
+    - name: Re-fetch WireGuard configurations after wg1 creation
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/getWireguardConfigurations'
+        method: GET
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        status_code: 200
+        return_content: yes
+      register: wg_configs_updated
+      when: not wg1_exists
+
+    - name: Update wg1 status after creation
+      ansible.builtin.set_fact:
+        wg1_exists: "{{ wg_configs_updated.json.data | selectattr('Name', 'equalto', 'wg1') | list | length > 0 }}"
+        wg1_running: "{{ (wg_configs_updated.json.data | selectattr('Name', 'equalto', 'wg1') | list | first | default({})).get('Status', 'stopped') == 'running' }}"
+      when: not wg1_exists
+
+    - name: Start wg1 interface if not running
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/toggleWireguardConfiguration?configurationName=wg1'
+        method: GET
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        status_code: 200
+        return_content: yes
+      when: wg1_exists and not wg1_running
+      register: wg1_toggle
+
+    - name: Wait for wg1 to start
+      ansible.builtin.pause:
+        seconds: 5
+      when: wg1_exists and not wg1_running
+
+    # --- Peer seeding ---
+
+    - name: Define wg1 peers to create
+      ansible.builtin.set_fact:
+        wg1_peers:
+          - name: 'mobile-1'
+            ip: '10.66.66.2'
+          - name: 'mobile-2'
+            ip: '10.66.66.3'
+          - name: 'tablet-1'
+            ip: '10.66.66.4'
+          - name: 'laptop-1'
+            ip: '10.66.66.5'
+          - name: 'laptop-2'
+            ip: '10.66.66.6'
+          - name: 'desktop-1'
+            ip: '10.66.66.7'
+          - name: 'other-1'
+            ip: '10.66.66.8'
+          - name: 'other-2'
+            ip: '10.66.66.9'
+          - name: 'other-3'
+            ip: '10.66.66.10'
+
+    - name: Get existing peers for wg1
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/getWireguardConfigurationInfo?configurationName=wg1'
+        method: GET
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        status_code: 200
+        return_content: yes
+      register: wg1_info
+      when: wg1_exists
+
+    - name: Extract existing peer names
+      ansible.builtin.set_fact:
+        existing_peer_names: "{{ wg1_info.json.data.configurationPeers | map(attribute='name') | list }}"
+      when: wg1_exists
+
+    - name: Add new peers to wg1
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/addPeers/wg1'
+        method: POST
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        body_format: json
+        body:
+          bulkAdd: false
+          bulkAddAmount: 0
+          name: '{{ item.name }}'
+          allowed_ips:
+            - '{{ item.ip }}/32'
+          DNS: '10.101.10.2'
+          endpoint_allowed_ip: '0.0.0.0/0'
+          keepalive: 25
+          mtu: 1380
+          preshared_key: ''
+          preshared_key_bulkAdd: false
+          advanced_security: 'off'
+          allowed_ips_validation: true
+        status_code: 200
+        return_content: yes
+      loop: "{{ wg1_peers }}"
+      when:
+        - wg1_exists
+        - item.name not in existing_peer_names
+      register: add_peer_results
+      loop_control:
+        label: "{{ item.name }} ({{ item.ip }})"
+
+    - name: Display peer creation summary
+      ansible.builtin.debug:
+        msg: "Created {{ add_peer_results.results | selectattr('changed', 'equalto', true) | list | length }} new peers, {{ existing_peer_names | length }} already existed"
+      when: wg1_exists
+
+    # --- Save peer configs ---
+
+    - name: Get updated peer information
+      ansible.builtin.uri:
+        url: 'http://localhost:10086/api/getWireguardConfigurationInfo?configurationName=wg1'
+        method: GET
+        headers:
+          Content-Type: 'application/json'
+          Cookie: 'authToken={{ wgdashboard_login.cookies.authToken }}; session={{ wgdashboard_login.cookies.session }}'
+        status_code: 200
+        return_content: yes
+      register: wg1_peers_info
+      when: wg1_exists
+
+    - name: Ensure peer config directory exists
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/wireguard/config'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Save peer configurations to files
+      ansible.builtin.copy:
+        content: |
+          [Interface]
+          PrivateKey = {{ item.private_key }}
+          Address = {{ item.allowed_ip | regex_replace('/32$', '/32') }}
+          DNS = {{ item.DNS }}
+          MTU = {{ item.mtu }}
+
+          [Peer]
+          PublicKey = {{ wg1_peers_info.json.data.configurationInfo.PublicKey }}
+          PresharedKey = {{ item.preshared_key if item.preshared_key else '' }}
+          AllowedIPs = {{ item.endpoint_allowed_ip }}
+          Endpoint = {{ rpi_public_ip }}:51821
+          PersistentKeepalive = {{ item.keepalive }}
+        dest: "/home/{{ ansible_user }}/wireguard/config/peer_{{ item.name | replace(' ', '_') }}.conf"
+        owner: "{{ ansible_user }}"
+        group: "{{ ansible_user }}"
+        mode: '0600'
+      loop: "{{ wg1_peers_info.json.data.configurationPeers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: wg1_exists
+
+    - name: Install qrencode
+      ansible.builtin.apt:
+        name: qrencode
+        state: present
+        update_cache: false
+      become: true
+      become_user: root
+
+    - name: Generate QR code PNG images for each peer
+      ansible.builtin.shell:
+        cmd: "qrencode -t PNG -o '/home/{{ ansible_user }}/wireguard/config/peer_{{ item.name | replace(' ', '_') }}.png' < '/home/{{ ansible_user }}/wireguard/config/peer_{{ item.name | replace(' ', '_') }}.conf'"
+      loop: "{{ wg1_peers_info.json.data.configurationPeers }}"
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: true
+      when: wg1_exists
+
+    - name: Display summary
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "WGDashboard RPi is ready!"
+          - "RPi public endpoint: {{ rpi_public_ip }}:51821"
+          - "VPN subnet: 10.66.66.0/24"
+          - "Local network access: {{ rpi_lan_ip | default('192.168.72.0/24') | regex_replace('\\.[0-9]+$', '.0/24') }}"
+          - "DNS server: 10.101.10.2 (OrangePi Pi-hole via VPN)"
+          - "Dashboard: https://wg-rpi.{{ domain }}"
+          - "Peer configs: ~/wireguard/config/peer_*.conf"
+          - "QR codes: ~/wireguard/config/peer_*.png"
+          - "=========================================="

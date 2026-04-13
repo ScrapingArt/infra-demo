@@ -1,0 +1,22 @@
+[Unit]
+Description=Baikal CalDAV/CardDAV Server
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/ckulka/baikal:latest
+ContainerName=baikal
+Environment=TZ=Europe/Paris
+Volume=%h/baikal/Specific:/var/www/baikal/Specific:Z
+Volume=%h/baikal/config:/var/www/baikal/config:Z
+PublishPort=8085:80
+Network=proxy.network
+IP=10.101.2.8
+AutoUpdate=registry
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=70
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,123 @@
+#!/bin/bash
+# WireGuard Dashboard Testing & Debugging Script
+# Quick validation of WGDashboard deployment and connectivity
+
+echo "╔════════════════════════════════════════════════════════════════╗"
+echo "║          WireGuard Dashboard Testing & Debug Tool             ║"
+echo "╚════════════════════════════════════════════════════════════════╝"
+
+# Colors for output
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m' # No Color
+
+# Helper functions
+success() { echo -e "${GREEN}✓${NC} $1"; }
+warning() { echo -e "${YELLOW}⚠${NC} $1"; }
+error() { echo -e "${RED}✗${NC} $1"; }
+
+echo -e "\n${YELLOW}[1/8]${NC} WGDashboard Service Status"
+echo "═══════════════════════════════════════════════════════════════"
+if systemctl --user is-active --quiet wgdashboard.service; then
+    success "WGDashboard service is running"
+    systemctl --user status wgdashboard.service --no-pager -l | head -15
+else
+    error "WGDashboard service is NOT running"
+    systemctl --user status wgdashboard.service --no-pager -l | head -15
+fi
+
+echo -e "\n${YELLOW}[2/8]${NC} WireGuard Interface Status"
+echo "═══════════════════════════════════════════════════════════════"
+if wg show wg0 &>/dev/null; then
+    success "WireGuard interface wg0 exists"
+    wg show wg0
+else
+    error "WireGuard interface wg0 NOT found"
+    echo "Available interfaces:"
+    ip link show | grep -E "^[0-9]+:" | awk '{print $2}'
+fi
+
+echo -e "\n${YELLOW}[3/8]${NC} WGDashboard Container Status"
+echo "═══════════════════════════════════════════════════════════════"
+if podman ps -a --filter "name=wgdashboard" --format "table {% raw %}{{.Names}}\t{{.Status}}\t{{.Ports}}{% endraw %}" | grep -q wgdashboard; then
+    success "WGDashboard container found"
+    podman ps -a --filter "name=wgdashboard" --format "table {% raw %}{{.Names}}\t{{.Status}}\t{{.Ports}}{% endraw %}"
+else
+    error "WGDashboard container NOT found"
+fi
+
+echo -e "\n${YELLOW}[4/8]${NC} Network Connectivity (Pi-hole)"
+echo "═══════════════════════════════════════════════════════════════"
+if podman exec wgdashboard ping -c 3 10.101.10.2 &>/dev/null; then
+    success "WGDashboard can reach Pi-hole (10.101.10.2)"
+    podman exec wgdashboard ping -c 3 10.101.10.2 2>&1 | tail -3
+else
+    error "Cannot reach Pi-hole from WGDashboard container"
+fi
+
+echo -e "\n${YELLOW}[5/8]${NC} WGDashboard HTTP Endpoint"
+echo "═══════════════════════════════════════════════════════════════"
+if curl -s -o /dev/null -w "%{http_code}" http://localhost:10086 | grep -q "200"; then
+    success "WGDashboard HTTP endpoint responding (port 10086)"
+else
+    warning "WGDashboard HTTP endpoint may not be ready"
+    echo "Response code: $(curl -s -o /dev/null -w "%{http_code}" http://localhost:10086 2>/dev/null || echo 'No response')"
+fi
+
+echo -e "\n${YELLOW}[6/8]${NC} Current Public IPv4"
+echo "═══════════════════════════════════════════════════════════════"
+PUBLIC_IP=$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null || echo "Unable to detect")
+if [ "$PUBLIC_IP" != "Unable to detect" ]; then
+    success "Public IPv4: $PUBLIC_IP"
+    if [ -f "/home/{{ ansible_user }}/wireguard/.current_public_ip" ]; then
+        STORED_IP=$(cat /home/{{ ansible_user }}/wireguard/.current_public_ip)
+        if [ "$PUBLIC_IP" == "$STORED_IP" ]; then
+            success "Stored IP matches current IP"
+        else
+            warning "Stored IP ($STORED_IP) differs from current IP ($PUBLIC_IP)"
+        fi
+    else
+        warning "No stored IP file found"
+    fi
+else
+    error "Failed to detect public IPv4"
+fi
+
+echo -e "\n${YELLOW}[7/8]${NC} Firewall Port Status"
+echo "═══════════════════════════════════════════════════════════════"
+echo "Checking UFW rules for WireGuard ports..."
+if sudo ufw status | grep -q "51820/udp"; then
+    success "Port 51820/udp is allowed in firewall"
+else
+    warning "Port 51820/udp may not be allowed"
+fi
+if sudo ufw status | grep -q "10086/tcp"; then
+    success "Port 10086/tcp is allowed in firewall"
+else
+    warning "Port 10086/tcp may not be allowed"
+fi
+
+echo -e "\n${YELLOW}[8/8]${NC} Recent Service Logs"
+echo "═══════════════════════════════════════════════════════════════"
+echo "Last 10 log entries:"
+journalctl --user -u wgdashboard.service -n 10 --no-pager
+
+echo -e "\n${YELLOW}Additional Information${NC}"
+echo "═══════════════════════════════════════════════════════════════"
+echo "Config directory: /home/{{ ansible_user }}/wireguard/config"
+echo "Update script: /home/{{ ansible_user }}/scripts/wg-endpoint-update.sh"
+echo "Update log: /home/{{ ansible_user }}/wireguard/endpoint-update.log"
+echo "NPM proxy host: https://wg.{{ public_domain | default('example.com') }}"
+
+echo -e "\n${YELLOW}Useful Commands${NC}"
+echo "═══════════════════════════════════════════════════════════════"
+echo "View full logs:        journalctl --user -u wgdashboard.service -f"
+echo "Restart service:       systemctl --user restart wgdashboard.service"
+echo "View WireGuard peers:  wg show wg0"
+echo "Check container logs:  podman logs wgdashboard"
+echo "Test endpoint update:  /home/{{ ansible_user }}/scripts/wg-endpoint-update.sh"
+
+echo -e "\n╔════════════════════════════════════════════════════════════════╗"
+echo "║                      Testing Complete                          ║"
+echo "╚════════════════════════════════════════════════════════════════╝"

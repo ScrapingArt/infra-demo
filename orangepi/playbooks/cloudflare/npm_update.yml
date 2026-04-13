@@ -1,0 +1,124 @@
+---
+- name: Update Nginx Proxy Manager custom certificate
+  hosts: all
+  become: false
+  vars_files:
+      - secrets.yml
+  tasks:
+      - name: Wait for Nginx Proxy Manager to be ready
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}'
+            method: GET
+            status_code: 200
+        register: npm_ready
+        until: npm_ready.status == 200
+        retries: 30
+        delay: 2
+
+      - name: Get NPM admin token with updated credentials
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/tokens'
+            method: POST
+            body_format: json
+            body:
+                identity: '{{ npm_mail }}'
+                secret: '{{ npm_pass }}'
+            status_code: 200
+            return_content: true
+        register: npm_token
+
+      - name: List existing certificates
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates'
+            method: GET
+            headers:
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            status_code: 200
+            return_content: true
+        register: list_certs_result
+
+      - name: Find the certificate for the domain
+        ansible.builtin.set_fact:
+            npm_cert: "{{ (list_certs_result.json | selectattr('nice_name', 'equalto', domain) | list | first | default({})) }}"
+
+      - name: Delete existing certificate entry if found
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates/{{ npm_cert.id }}'
+            method: DELETE
+            headers:
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            status_code: 200
+        when: npm_cert.id is defined
+
+      - name: Wait for certificate files to exist
+        ansible.builtin.wait_for:
+            path: '/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/fullchain.pem'
+            state: present
+            timeout: 300
+
+      - name: Wait for private key file to exist
+        ansible.builtin.wait_for:
+            path: '/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/privkey.pem'
+            state: present
+            timeout: 300
+
+      - name: Create new custom certificate entry in NPM
+        ansible.builtin.shell: |
+            curl -s -X POST "http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates" \
+              -H "Authorization: Bearer {{ npm_token.json.token }}" \
+              -F "nice_name={{ domain }}" \
+              -F "provider=other"
+        register: cert_entry
+        changed_when: true
+
+      - name: Extract certificate ID from response
+        ansible.builtin.set_fact:
+            cert_id: '{{ (cert_entry.stdout | from_json).id }}'
+
+      - name: Upload certificate files to NPM entry
+        ansible.builtin.shell: |
+            curl -s -X POST "http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates/{{ cert_id }}/upload" \
+              -H "Authorization: Bearer {{ npm_token.json.token }}" \
+              -F "certificate=@/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/fullchain.pem" \
+              -F "certificate_key=@/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/privkey.pem"
+        register: upload_result
+        changed_when: true
+
+      - name: Get all proxy hosts from NPM
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: GET
+            headers:
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            status_code: 200
+            return_content: yes
+        register: npm_all_proxy_hosts
+
+      - name: Update all proxy hosts to use new certificate
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts/{{ item.id }}'
+            method: PUT
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names: '{{ item.domain_names }}'
+                forward_scheme: '{{ item.forward_scheme }}'
+                forward_host: '{{ item.forward_host }}'
+                forward_port: '{{ item.forward_port }}'
+                access_list_id: '{{ item.access_list_id | default(0) }}'
+                certificate_id: '{{ cert_id }}'
+                ssl_forced: '{{ item.ssl_forced }}'
+                caching_enabled: '{{ item.caching_enabled | default(false) }}'
+                block_exploits: '{{ item.block_exploits | default(true) }}'
+                allow_websocket_upgrade: '{{ item.allow_websocket_upgrade | default(false) }}'
+                http2_support: '{{ item.http2_support | default(true) }}'
+                hsts_enabled: '{{ item.hsts_enabled | default(true) }}'
+                hsts_subdomains: '{{ item.hsts_subdomains | default(true) }}'
+                advanced_config: '{{ item.advanced_config | default("") }}'
+                locations: '{{ item.locations | default([]) }}'
+                meta: '{{ item.meta | default({}) }}'
+            status_code: 200
+        loop: '{{ npm_all_proxy_hosts.json }}'
+        when: item.enabled | default(1) == 1

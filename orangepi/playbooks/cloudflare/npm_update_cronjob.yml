@@ -1,0 +1,63 @@
+---
+- name: Setup NPM Certificate Update Cronjob on Server
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+  tasks:
+      - name: Ensure ansible playbook directory exists on server
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/ansible-playbooks'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Copy npm_update.yml to server
+        ansible.builtin.copy:
+            src: npm_update.yml
+            dest: '/home/{{ ansible_user }}/ansible-playbooks/npm_update.yml'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+      - name: Copy inventory file to server
+        ansible.builtin.copy:
+            src: ../../inventory.ini
+            dest: '/home/{{ ansible_user }}/ansible-playbooks/inventory.ini'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+      - name: Copy secrets file to server
+        ansible.builtin.copy:
+            src: ../../secrets.yml
+            dest: '/home/{{ ansible_user }}/ansible-playbooks/secrets.yml'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0600'
+
+      - name: Install ansible on server if not present
+        ansible.builtin.apt:
+            name:
+                - ansible
+                - python3-pip
+            state: present
+            update_cache: true
+
+      - name: Create cronjob for npm certificate update (runs after certbot renewal)
+        ansible.builtin.cron:
+            name: "Update NPM certificates after renewal"
+            minute: '30'
+            hour: '3'
+            weekday: '0'
+            job: 'cd /home/{{ ansible_user }}/ansible-playbooks && ansible-playbook -i inventory.ini npm_update.yml --limit localhost 2>&1 | logger -t npm-cert-update'
+            user: '{{ ansible_user }}'
+
+      - name: Display cronjob setup confirmation
+        ansible.builtin.debug:
+            msg:
+                - "NPM certificate update cronjob installed successfully"
+                - "Playbook location: /home/{{ ansible_user }}/ansible-playbooks/npm_update.yml"
+                - "Schedule: Every Sunday at 3:30 AM (30 minutes after certbot renewal)"
+                - "You can test it manually with: cd ~/ansible-playbooks && ansible-playbook -i inventory.ini npm_update.yml --limit localhost"

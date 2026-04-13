@@ -1,0 +1,28 @@
+[Unit]
+Description=CouchDB for Obsidian LiveSync
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/library/couchdb:3.3.3
+ContainerName=couchdb
+Environment=COUCHDB_USER={{ couchdb_user }}
+Environment=COUCHDB_PASSWORD={{ couchdb_pass }}
+Volume=%h/couchdb/data:/opt/couchdb/data:Z
+Volume=%h/couchdb/config:/opt/couchdb/etc/local.d:Z
+Network=proxy.network
+IP=10.101.2.14
+AutoUpdate=registry
+# Health check for CouchDB
+HealthCmd=curl -f http://localhost:5984/ || exit 1
+HealthInterval=30s
+HealthRetries=3
+HealthStartPeriod=10s
+HealthTimeout=5s
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=70
+
+[Install]
+WantedBy=default.target

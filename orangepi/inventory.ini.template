@@ -1,0 +1,13 @@
+[local]
+local ansible_host=<LOCAL_IP> ansible_user=orangepi ansible_ssh_private_key_file=~/.ssh/id_rsa npm_url=localhost npm_port=81
+
+[remote]
+remote ansible_host=<REMOTE_IP> ansible_user=orangepi ansible_ssh_private_key_file=~/.ssh/id_rsa npm_url=localhost npm_port=81
+
+[cloudflared]
+cloudflared ansible_host=<CLOUDFLARED_ADDRESS> ansible_user=orangepi ansible_ssh_private_key_file=~/.ssh/id_rsa npm_url=localhost npm_port=81
+
+[orangepi:children]
+local
+remote
+cloudflared

@@ -1,0 +1,139 @@
+---
+- name: Certbot certificate management
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+
+  tasks:
+      - name: Get UID for the user
+        ansible.builtin.command:
+            cmd: id -u {{ ansible_user }}
+        check_mode: false
+        register: user_uid_output
+        changed_when: false
+
+      - name: Set user_uid fact
+        ansible.builtin.set_fact:
+            user_uid: '{{ user_uid_output.stdout }}'
+
+      - name: Install requests library for podman modules
+        ansible.builtin.apt:
+            name: python3-requests
+            state: present
+            update_cache: yes
+
+      - name: Ensure certbot directories exist
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/certbot/{{ item }}'
+            state: directory
+            owner: "{{ ansible_user }}"
+            group: "{{ ansible_user }}"
+            mode: '0755'
+        loop:
+            - etc/letsencrypt
+            - var/lib/letsencrypt
+            - var/log/letsencrypt
+        become: true
+        become_user: "{{ ansible_user }}"
+
+      - name: Create Cloudflare credentials file
+        ansible.builtin.copy:
+          dest: '/home/{{ ansible_user }}/certbot/cloudflare.ini'
+          content: |
+            dns_cloudflare_api_token = {{ cloudflare_api_token }}
+          owner: "{{ ansible_user }}"
+          group: "{{ ansible_user }}"
+          mode: '0600'
+        become: true
+        become_user: "{{ ansible_user }}"
+
+      - name: Run certbot container to deploy certificates (Podman)
+        ansible.builtin.command:
+          cmd: >
+            podman run --rm
+            --runtime /home/{{ ansible_user }}/bin/runc
+            -v /home/{{ ansible_user }}/certbot/etc/letsencrypt:/etc/letsencrypt
+            -v /home/{{ ansible_user }}/certbot/var/lib/letsencrypt:/var/lib/letsencrypt
+            -v /home/{{ ansible_user }}/certbot/var/log/letsencrypt:/var/log/letsencrypt
+            -v /home/{{ ansible_user }}/certbot/cloudflare.ini:/etc/letsencrypt/cloudflare.ini:ro
+            docker.io/certbot/dns-cloudflare
+            certonly --non-interactive --agree-tos
+            {% if force_renewal | default(false) | bool %}--force-renewal{% endif %}
+            --email "{{ npm_mail }}"
+            --preferred-challenges dns
+            --authenticator dns-cloudflare
+            --dns-cloudflare-credentials /etc/letsencrypt/cloudflare.ini
+            --dns-cloudflare-propagation-seconds 60
+            -d "{{ domain }}"
+            -d "*.{{ domain }}"
+        environment:
+          XDG_RUNTIME_DIR: "/run/user/{{ user_uid }}"
+        become: true
+        become_user: "{{ ansible_user }}"
+        register: certbot_deploy_result
+        changed_when: "'Congratulations' in certbot_deploy_result.stdout or 'Certificate not yet due for renewal' in certbot_deploy_result.stdout or 'dry run' in certbot_deploy_result.stdout"
+        when: not (skip_renewal | default(false) | bool)
+
+      - name: Ensure ansible playbook directory exists on server
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/ansible-playbooks'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Copy npm_update.yml to server
+        ansible.builtin.copy:
+            src: npm_update.yml
+            dest: '/home/{{ ansible_user }}/ansible-playbooks/npm_update.yml'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+      - name: Copy inventory file to server
+        ansible.builtin.copy:
+            src: ../../inventory.ini
+            dest: '/home/{{ ansible_user }}/ansible-playbooks/inventory.ini'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+      - name: Copy secrets file to server
+        ansible.builtin.copy:
+            src: ../../secrets.yml
+            dest: '/home/{{ ansible_user }}/ansible-playbooks/secrets.yml'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0600'
+
+      - name: Install ansible on server if not present
+        ansible.builtin.apt:
+            name:
+                - ansible
+                - python3-pip
+            state: present
+            update_cache: true
+
+      - name: Create cronjob for certbot renewal (Podman)
+        ansible.builtin.cron:
+          name: "Renew Let's Encrypt certificates with certbot container"
+          minute: '0'
+          hour: '3'
+          weekday: '0'
+          job: 'XDG_RUNTIME_DIR=/run/user/{{ user_uid }} podman run --rm --runtime /home/{{ ansible_user }}/bin/runc -v /home/{{ ansible_user }}/certbot/etc/letsencrypt:/etc/letsencrypt -v /home/{{ ansible_user }}/certbot/var/lib/letsencrypt:/var/lib/letsencrypt -v /home/{{ ansible_user }}/certbot/var/log/letsencrypt:/var/log/letsencrypt -v /home/{{ ansible_user }}/certbot/cloudflare.ini:/etc/letsencrypt/cloudflare.ini:ro docker.io/certbot/dns-cloudflare certonly --non-interactive --agree-tos --email "{{ npm_mail }}" --preferred-challenges dns --authenticator dns-cloudflare --dns-cloudflare-credentials /etc/letsencrypt/cloudflare.ini --dns-cloudflare-propagation-seconds 60 -d "{{ domain }}" -d "*.{{ domain }}" > /home/{{ ansible_user }}/certbot/var/log/letsencrypt/certbot-renew.log 2>&1'
+          user: "{{ ansible_user }}"
+        become: true
+        become_user: "{{ ansible_user }}"
+
+      - name: Create cronjob for npm certificate update (runs after certbot renewal)
+        ansible.builtin.cron:
+            name: "Update NPM certificates after renewal"
+            minute: '30'
+            hour: '3'
+            weekday: '0'
+            job: 'cd /home/{{ ansible_user }}/ansible-playbooks && ansible-playbook -i inventory.ini npm_update.yml --limit localhost >> /home/{{ ansible_user }}/certbot/var/log/letsencrypt/npm-update.log 2>&1'
+            user: '{{ ansible_user }}'
+        become: true
+        become_user: "{{ ansible_user }}"
+

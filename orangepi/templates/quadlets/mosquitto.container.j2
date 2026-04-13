@@ -1,0 +1,24 @@
+[Unit]
+Description=Mosquitto MQTT Broker
+After=network-online.target proxy.network.service
+Wants=network-online.target proxy.network.service
+
+[Container]
+ContainerName=mosquitto
+Image=docker.io/eclipse-mosquitto:latest
+AutoUpdate=registry
+PublishPort=1883:1883
+PublishPort=9001:9001
+Volume=/home/{{ ansible_user }}/mosquitto/config:/mosquitto/config:Z
+Volume=/home/{{ ansible_user }}/mosquitto/data:/mosquitto/data:Z
+Volume=/home/{{ ansible_user }}/mosquitto/log:/mosquitto/log:Z
+# Network Configuration (both networks need PodmanArgs for static IPs)
+PodmanArgs=--network systemd-infra:ip=10.101.10.5
+PodmanArgs=--network systemd-proxy:ip=10.101.2.4
+
+[Service]
+Restart=always
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target default.target

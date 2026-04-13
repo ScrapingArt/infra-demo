@@ -1,0 +1,34 @@
+[Unit]
+Description=Pi-hole DNS
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=pihole
+Image=docker.io/pihole/pihole:latest
+AutoUpdate=image
+
+# Network Configuration
+Network=infra.network
+IP=10.101.10.2
+
+# Ports (External Access)
+PublishPort=53:53/tcp
+PublishPort=53:53/udp
+# Map Pi-hole web to 8080 to avoid conflict with NPM's port 80
+PublishPort=8080:80/tcp
+
+Environment=TZ=Europe/Paris
+Volume=%h/pihole/etc-pihole:/etc/pihole
+Volume=%h/pihole/etc-dnsmasq.d:/etc/dnsmasq.d
+AddCapability=NET_ADMIN
+
+[Service]
+Restart=unless-stopped
+# Add return route for WireGuard peers so Pi-hole can send DNS replies back.
+# This runs after Pi-hole starts, making it self-contained regardless of
+# wgdashboard boot order (wgdashboard's ExecStartPost may run before Pi-hole is ready).
+ExecStartPost=-/usr/bin/podman exec pihole sh -c 'ip route add 10.55.55.0/24 via 10.101.10.3 2>/dev/null; true'
+
+[Install]
+WantedBy=default.target

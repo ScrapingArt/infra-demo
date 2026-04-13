@@ -1,0 +1,224 @@
+---
+- name: Deploy Stirling-PDF as Rootless Podman Quadlet
+  hosts: all
+  become: true
+  vars_files:
+    - ../../secrets.yml
+
+  tasks:
+    - name: Get UID for the user
+      ansible.builtin.command:
+        cmd: id -u {{ ansible_user }}
+      check_mode: false
+      register: user_uid_output
+      changed_when: false
+
+    - name: Set user_uid fact
+      ansible.builtin.set_fact:
+        user_uid: '{{ user_uid_output.stdout }}'
+
+    - name: Stop stirling-pdf if running in podman-compose
+      ansible.builtin.command:
+        cmd: podman stop stirling-pdf
+      become: true
+      become_user: '{{ ansible_user }}'
+      ignore_errors: true
+
+    - name: Remove stirling-pdf container
+      ansible.builtin.command:
+        cmd: podman rm stirling-pdf
+      become: true
+      become_user: '{{ ansible_user }}'
+      ignore_errors: true
+
+    - name: Ensure Quadlet systemd directory exists
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/.config/containers/systemd'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Ensure Stirling-PDF data directories exist
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/{{ item }}'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+      loop:
+        - stirling-pdf/customFiles
+        - stirling-pdf/trainingData
+        - stirling-pdf
+
+    - name: Template Stirling-PDF start-on-demand script
+      ansible.builtin.template:
+        src: ../../templates/stirling-start-on-demand.sh.j2
+        dest: '/home/{{ ansible_user }}/stirling-pdf/start-on-demand.sh'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Template Stirling-PDF idle-check script
+      ansible.builtin.template:
+        src: ../../templates/stirling-idle-check.sh.j2
+        dest: '/home/{{ ansible_user }}/stirling-pdf/idle-check.sh'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+      tags: [idle-check]
+
+    - name: Template Stirling-PDF environment file
+      ansible.builtin.template:
+        src: ../../templates/stirling-pdf.env.j2
+        dest: '/home/{{ ansible_user }}/stirling-pdf/.env'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0600'
+
+    - name: Template Stirling-PDF on-demand proxy
+      ansible.builtin.template:
+        src: ../../templates/stirling-proxy.py.j2
+        dest: '/home/{{ ansible_user }}/stirling-pdf/stirling-proxy.py'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Template Stirling-PDF proxy service unit
+      ansible.builtin.template:
+        src: ../../templates/stirling-proxy.service.j2
+        dest: '/home/{{ ansible_user }}/.config/systemd/user/stirling-proxy.service'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+
+    - name: Template Stirling-PDF idle-check service unit
+      ansible.builtin.template:
+        src: ../../templates/stirling-pdf-idle-check.service.j2
+        dest: '/home/{{ ansible_user }}/.config/systemd/user/stirling-pdf-idle-check.service'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+
+    - name: Template Stirling-PDF idle-check timer unit
+      ansible.builtin.template:
+        src: ../../templates/stirling-pdf-idle-check.timer.j2
+        dest: '/home/{{ ansible_user }}/.config/systemd/user/stirling-pdf-idle-check.timer'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+
+    - name: Template Stirling-PDF Quadlet container unit
+      ansible.builtin.template:
+        src: ../../templates/quadlets/stirling-pdf.container.j2
+        dest: '/home/{{ ansible_user }}/.config/containers/systemd/stirling-pdf.container'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+      notify: Reload systemd user daemon and restart stirling-pdf
+
+    - name: Pull stirling-pdf image
+      ansible.builtin.command:
+        cmd: podman pull docker.stirlingpdf.com/stirlingtools/stirling-pdf:latest
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Reload systemd user daemon to generate quadlet units
+      ansible.builtin.systemd:
+        scope: user
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Create stirling-pdf.service.d override directory
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/.config/systemd/user/stirling-pdf.service.d'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Template stirling-pdf service override (disable auto-restart)
+      ansible.builtin.template:
+        src: ../../templates/stirling-pdf-override.conf.j2
+        dest: '/home/{{ ansible_user }}/.config/systemd/user/stirling-pdf.service.d/override.conf'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+
+    - name: Reload daemon again after override
+      ansible.builtin.systemd:
+        scope: user
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Stop stirling-pdf.service
+      ansible.builtin.systemd:
+        name: stirling-pdf.service
+        scope: user
+        state: stopped
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+      ignore_errors: true
+
+    - name: Disable stirling-pdf.service auto-start
+      ansible.builtin.systemd:
+        name: stirling-pdf.service
+        scope: user
+        enabled: false
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Reload daemon for idle-check timer/service
+      ansible.builtin.systemd:
+        scope: user
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Enable stirling-pdf-idle-check.timer for auto-shutdown
+      ansible.builtin.systemd:
+        name: stirling-pdf-idle-check.timer
+        scope: user
+        state: started
+        enabled: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Enable and start stirling-proxy.service
+      ansible.builtin.systemd:
+        name: stirling-proxy.service
+        scope: user
+        state: started
+        enabled: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+  handlers:
+    - name: Reload systemd user daemon and restart stirling-pdf
+      ansible.builtin.systemd:
+        name: stirling-pdf.service
+        scope: user
+        state: restarted
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'

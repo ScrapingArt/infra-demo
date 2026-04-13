@@ -1,0 +1,47 @@
+---
+- name: Configure IP Tracker "phone home" cron job
+  hosts: raspberry
+  become: true
+  vars_files:
+    - ../../secrets.yml
+  tasks:
+    - name: Create scripts directory
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/scripts'
+        state: directory
+        owner: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Template IP tracker ping script
+      ansible.builtin.template:
+        src: ../../templates/scripts/ip-tracker-ping.sh.j2
+        dest: '/home/{{ ansible_user }}/scripts/ip-tracker-ping.sh'
+        owner: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Add cron job to ping IP tracker every 15 minutes
+      ansible.builtin.cron:
+        name: "IP Tracker phone home"
+        minute: "*/15"
+        job: '/home/{{ ansible_user }}/scripts/ip-tracker-ping.sh'
+        user: '{{ ansible_user }}'
+        state: present
+
+    - name: Test IP tracker ping manually
+      ansible.builtin.command:
+        cmd: '/home/{{ ansible_user }}/scripts/ip-tracker-ping.sh'
+      become: true
+      become_user: '{{ ansible_user }}'
+      register: ip_tracker_test
+      changed_when: false
+
+    - name: Display IP tracker test result
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "IP Tracker cron job configured!"
+          - "Test result:"
+          - "{{ ip_tracker_test.stdout_lines | default(['No output']) }}"
+          - "=========================================="
+          - "RPi will ping OrangePi's ip-tracker every 15 minutes"
+          - "Check logs on OrangePi: tail -f ~/ip-tracker/logs/ip-tracker.log"

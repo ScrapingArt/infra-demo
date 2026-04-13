@@ -1,0 +1,15 @@
+[NetDev]
+Name=wg0
+Kind=wireguard
+Description=WireGuard VPN to OrangePi
+
+[WireGuard]
+PrivateKey={{ rpi_wg_privkey }}
+ListenPort=0
+
+[WireGuardPeer]
+PublicKey={{ orangepi_wg_pubkey }}
+PresharedKey=
+AllowedIPs=10.55.55.0/24,10.89.0.0/16
+Endpoint={{ orangepi_wg_endpoint }}
+PersistentKeepalive=25

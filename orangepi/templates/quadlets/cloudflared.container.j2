@@ -1,0 +1,18 @@
+[Unit]
+Description=Cloudflared container
+After=network-online.target
+
+[Container]
+ContainerName=cloudflared
+Image=docker.io/cloudflare/cloudflared:latest
+AutoUpdate=image
+
+PodmanArgs=--network=host
+
+Exec=tunnel --no-autoupdate run --token {{ cloudflared_token }}
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

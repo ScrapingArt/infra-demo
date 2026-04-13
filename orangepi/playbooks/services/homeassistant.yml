@@ -1,0 +1,273 @@
+---
+- name: Home Assistant Onboarding
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+  vars:
+      ha_config_dir: '/home/{{ ansible_user }}/homeassistant/config'
+      ha_owner: '{{ ansible_user }}'
+      ha_group: '{{ ansible_user }}'
+  tasks:
+      - name: Get UID for the user
+        ansible.builtin.command:
+            cmd: id -u {{ ansible_user }}
+        check_mode: false
+        register: user_uid_output
+        changed_when: false
+
+      - name: Set user_uid fact
+        ansible.builtin.set_fact:
+            user_uid: '{{ user_uid_output.stdout }}'
+
+      - name: Stop and remove existing Home Assistant container (rebuild mode)
+        ansible.builtin.systemd:
+            name: homeassistant
+            state: stopped
+            scope: user
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        when: rebuild is defined and rebuild | bool
+        failed_when: false
+
+      - name: Remove existing Home Assistant container (rebuild mode)
+        ansible.builtin.command:
+            cmd: podman rm -f homeassistant
+        when: rebuild is defined and rebuild | bool
+        failed_when: false
+
+      - name: Install python3-bcrypt for password hashing
+        ansible.builtin.apt:
+            name: python3-bcrypt
+            state: present
+            update_cache: true
+
+      - name: Add user to dialout group for USB device access
+        ansible.builtin.user:
+            name: '{{ ansible_user }}'
+            groups: dialout
+            append: true
+
+      - name: Ensure Home Assistant config directory exists
+        ansible.builtin.file:
+            path: '{{ ha_config_dir }}'
+            state: directory
+            owner: '{{ ha_owner }}'
+            group: '{{ ha_group }}'
+            mode: '0755'
+
+      - name: Get proxy network information
+        ansible.builtin.command:
+            cmd: podman network inspect proxy
+        register: podman_network_info
+        become: true
+        become_user: '{{ ansible_user }}'
+        check_mode: false
+        changed_when: false
+        failed_when: false
+
+      - name: Extract container network subnet (from proxy network or use default)
+        ansible.builtin.set_fact:
+            container_subnet: "{{ (podman_network_info.stdout | from_json)[0].subnets[0].subnet if podman_network_info.rc == 0 else '10.101.2.0/24' }}"
+
+      - name: Template Home Assistant configuration files
+        ansible.builtin.template:
+            src: '../../templates/homeassistant/{{ item.src }}'
+            dest: '{{ ha_config_dir }}/{{ item.dest }}'
+            owner: '{{ ha_owner }}'
+            group: '{{ ha_group }}'
+            mode: '{{ item.mode }}'
+        loop:
+            - { src: configuration.yaml.j2, dest: configuration.yaml, mode: '0644' }
+            - { src: automations.yaml.j2,   dest: automations.yaml,   mode: '0644' }
+            - { src: scripts.yaml.j2,       dest: scripts.yaml,       mode: '0644' }
+            - { src: scenes.yaml.j2,        dest: scenes.yaml,        mode: '0644' }
+            - { src: secrets.yaml.j2,       dest: secrets.yaml,       mode: '0600' }
+
+      - name: Ensure Home Assistant .storage directory exists
+        ansible.builtin.file:
+            path: '{{ ha_config_dir }}/.storage'
+            state: directory
+            owner: '{{ ha_owner }}'
+            group: '{{ ha_group }}'
+            mode: '0755'
+
+      - name: Template Lovelace dashboard configuration
+        ansible.builtin.template:
+            src: '../../templates/homeassistant/lovelace.json.j2'
+            dest: '{{ ha_config_dir }}/.storage/lovelace'
+            owner: '{{ ha_owner }}'
+            group: '{{ ha_group }}'
+            mode: '0644'
+
+      - name: Restart Home Assistant systemd service
+        ansible.builtin.systemd:
+            name: homeassistant
+            state: restarted
+            daemon_reload: true
+            scope: user
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        when: not ansible_check_mode
+
+      - name: Wait for Home Assistant to be ready (check onboarding endpoint)
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/onboarding.html'
+            method: GET
+            status_code: 200
+        register: ha_ready
+        until: ha_ready.status == 200
+        retries: 30
+        delay: 5
+        when: not ansible_check_mode
+
+      - name: Create user via onboarding API
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/onboarding/users'
+            method: POST
+            body_format: json
+            body:
+                client_id: 'http://127.0.0.1:8123/'
+                name: '{{ homeassistant_user }}'
+                username: '{{ homeassistant_user }}'
+                password: '{{ homeassistant_pass }}'
+                language: 'en'
+            status_code: [200, 201, 400, 403, 405]
+            return_content: true
+        register: onboarding_result
+        when: not ansible_check_mode
+        failed_when: false
+
+      - name: Exchange auth_code for access token
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/auth/token'
+            method: POST
+            body_format: form-urlencoded
+            body:
+                grant_type: 'authorization_code'
+                client_id: 'http://127.0.0.1:8123/'
+                code: '{{ onboarding_result.json.auth_code }}'
+            status_code: [200, 400, 401]
+            return_content: true
+        register: auth_token
+        when: onboarding_result.json.auth_code is defined
+        failed_when: false
+
+      - name: Complete core configuration via onboarding API
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/onboarding/core_config'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                location_name: 'Home'
+                latitude: 48.8566
+                longitude: 2.3522
+                elevation: 0
+                unit_system: 'metric'
+                time_zone: 'Europe/Paris'
+                currency: 'EUR'
+            status_code: [200, 201, 400, 401, 403, 405]
+        when: auth_token.json.access_token is defined
+        failed_when: false
+
+      - name: Complete analytics via onboarding API
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/onboarding/analytics'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                base: false
+                diagnostics: false
+                usage: false
+                statistics: false
+            status_code: [200, 201, 400, 403, 405]
+        when: auth_token.json.access_token is defined
+        failed_when: false
+
+      - name: Complete integration setup via onboarding API
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/onboarding/integration'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                client_id: 'http://127.0.0.1:8123/'
+                redirect_uri: 'http://127.0.0.1:8123/auth/external/callback'
+            status_code: [200, 201, 400, 403, 405]
+        when: auth_token.json.access_token is defined
+        failed_when: false
+
+      - name: Start MQTT integration setup
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/config/config_entries/flow'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                handler: 'mqtt'
+            status_code: [200, 201, 409] # 409 means already configured
+            return_content: true
+        register: mqtt_flow
+        when: auth_token.json.access_token is defined
+        failed_when: false
+
+      - name: Configure MQTT broker via API
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/config/config_entries/flow/{{ mqtt_flow.json.flow_id }}'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                broker: '{{ lan_ip | default("192.168.72.10") }}'
+                port: 1883
+                username: '{{ mqtt_user }}'
+                password: '{{ mqtt_pass }}'
+            status_code: [200, 201]
+        when:
+          - auth_token.json.access_token is defined
+          - mqtt_flow.json.flow_id is defined # Only run if a new flow was started
+        failed_when: false
+
+      - name: Wait for Home Assistant to discover Zigbee dongle
+        ansible.builtin.pause:
+            seconds: 10
+        when: not ansible_check_mode
+
+      - name: Start ZHA integration setup
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/config/config_entries/flow'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                handler: 'zha'
+            status_code: [200, 201]
+        register: zha_flow
+        when: auth_token.json.access_token is defined
+        failed_when: false
+
+      - name: Configure ZHA with Zigbee dongle path
+        ansible.builtin.uri:
+            url: 'http://127.0.0.1:8123/api/config/config_entries/flow/{{ zha_flow.json.flow_id }}'
+            method: POST
+            headers:
+                Authorization: 'Bearer {{ auth_token.json.access_token }}'
+            body_format: json
+            body:
+                device_path: '/dev/ttyUSB0'
+                radio_type: 'ezsp'
+            status_code: [200, 201]
+        when: auth_token.json.access_token is defined and zha_flow.json.flow_id is defined
+        failed_when: false

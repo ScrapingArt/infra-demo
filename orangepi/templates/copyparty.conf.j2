@@ -1,0 +1,31 @@
+[global]
+  p: 8086, 3923
+  e2dsa
+  e2ts
+  z, qr
+  shr: /shr
+  shr-who: auth
+  rproxy: 1
+  xff-hdr: cf-connecting-ip
+  xff-src: lan
+
+[accounts]
+  orangepi: {{ copyparty_pass }}
+  user: {{ user_pass }}
+
+[/]
+  .
+  accs:
+    r: *
+    rwd: orangepi
+
+[/user]
+  ./user
+  accs:
+    rwd: orangepi, user
+
+[/priv]
+  ./priv
+  accs:
+    rwd: orangepi
+

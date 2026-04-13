@@ -1,0 +1,208 @@
+---
+- name: Deploy and Configure CouchDB for Obsidian LiveSync
+  hosts: all
+  become: true
+  vars_files:
+    - ../../secrets.yml
+
+  tasks:
+    - name: Get UID for the user
+      ansible.builtin.command:
+        cmd: id -u {{ ansible_user }}
+      check_mode: false
+      register: user_uid_output
+      changed_when: false
+
+    - name: Set user_uid fact
+      ansible.builtin.set_fact:
+        user_uid: '{{ user_uid_output.stdout }}'
+
+    - name: Ensure CouchDB data directories exist
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/{{ item }}'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+      loop:
+        - couchdb/data
+        - couchdb/config
+
+    - name: Fix CouchDB data directory ownership for rootless Podman
+      ansible.builtin.command:
+        cmd: podman unshare chown -R 5984:5984 /home/{{ ansible_user }}/couchdb/data /home/{{ ansible_user }}/couchdb/config
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+      changed_when: false
+
+    - name: Template CouchDB Quadlet container unit
+      ansible.builtin.template:
+        src: ../../templates/quadlets/couchdb.container.j2
+        dest: '/home/{{ ansible_user }}/.config/containers/systemd/couchdb.container'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+      notify: Reload systemd user daemon and restart couchdb
+
+    - name: Pull couchdb image
+      ansible.builtin.command:
+        cmd: podman pull docker.io/library/couchdb:3.3.3
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+      changed_when: false
+
+    - name: Flush handlers to start/restart couchdb
+      meta: flush_handlers
+
+    - name: Ensure CouchDB service is started and enabled
+      ansible.builtin.systemd:
+        name: couchdb.service
+        scope: user
+        state: started
+        enabled: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Wait for CouchDB to be ready
+      ansible.builtin.command:
+        cmd: podman inspect --format '{{ '{{' }}.State.Health.Status{{ '}}' }}' couchdb
+      register: couchdb_health
+      retries: 10
+      delay: 5
+      until: couchdb_health.stdout == "healthy"
+      changed_when: false
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Check CouchDB cluster setup state
+      ansible.builtin.command:
+        cmd: >
+          podman exec couchdb curl -s
+          -u {{ couchdb_user }}:{{ couchdb_pass }}
+          http://localhost:5984/_cluster_setup
+      register: cluster_state
+      changed_when: false
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Initialize CouchDB as single-node
+      ansible.builtin.command:
+        cmd: >
+          podman exec couchdb curl -s -X POST
+          -u {{ couchdb_user }}:{{ couchdb_pass }}
+          http://localhost:5984/_cluster_setup
+          -H "Content-Type: application/json"
+          -d '{"action":"enable_single_node","bind_address":"0.0.0.0","port":5984,"singlenode":true}'
+      register: cluster_setup_result
+      changed_when: '"ok" in cluster_setup_result.stdout'
+      when: (cluster_state.stdout | from_json).state == "cluster_enabled"
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Ensure system databases exist
+      ansible.builtin.command:
+        cmd: >
+          podman exec couchdb curl -s -o /dev/null -w "%{http_code}"
+          -X PUT -u {{ couchdb_user }}:{{ couchdb_pass }}
+          http://localhost:5984/{{ item }}
+      register: create_db_result
+      changed_when: create_db_result.stdout == '201'
+      failed_when: create_db_result.stdout not in ['201', '412']
+      loop:
+        - _users
+        - _replicator
+        - _global_changes
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Check if 'obsidian' database exists
+      ansible.builtin.command:
+        cmd: >
+          podman exec couchdb curl -s -o /dev/null -w "%{http_code}"
+          -u {{ couchdb_user }}:{{ couchdb_pass }}
+          http://localhost:5984/obsidian
+      register: obsidian_db_check
+      changed_when: false
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Create 'obsidian' database for LiveSync
+      ansible.builtin.command:
+        cmd: >
+          podman exec couchdb curl -s -o /dev/null -w "%{http_code}"
+          -X PUT -u {{ couchdb_user }}:{{ couchdb_pass }}
+          http://localhost:5984/obsidian
+      register: create_obsidian_result
+      changed_when: create_obsidian_result.stdout == '201'
+      failed_when: create_obsidian_result.stdout not in ['201', '412']
+      when: obsidian_db_check.stdout == '404'
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Enable CORS in CouchDB (required for Obsidian LiveSync / Electron)
+      ansible.builtin.command:
+        cmd: >
+          podman exec couchdb curl -s -o /dev/null -w "%{http_code}"
+          -X PUT -u {{ couchdb_user }}:{{ couchdb_pass }}
+          http://localhost:5984/_node/_local/_config/{{ item.section }}/{{ item.key }}
+          -d '"{{ item.value }}"'
+      register: cors_result
+      changed_when: cors_result.stdout == '200'
+      failed_when: cors_result.stdout not in ['200']
+      loop:
+        - { section: 'httpd',        key: 'enable_cors',  value: 'true' }
+        - { section: 'cors',         key: 'origins',      value: '*' }
+        - { section: 'cors',         key: 'credentials',  value: 'true' }
+        - { section: 'cors',         key: 'methods',      value: 'GET, PUT, POST, HEAD, DELETE' }
+        - { section: 'cors',         key: 'headers',      value: 'accept, authorization, content-type, origin, referer' }
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Display CouchDB deployment completion
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "CouchDB for Obsidian LiveSync is deployed!"
+          - "=========================================="
+          - ""
+          - "ACCESS COUCHDB:"
+          - "  • Internal: http://10.101.2.14:5984"
+          - "  • Admin User: {{ couchdb_user }}"
+          - "  • Admin Pass: (from secrets.yml: couchdb_pass)"
+          - ""
+          - "NEXT STEPS (Phase 2):"
+          - "  • Configure NPM Proxy Host"
+          - "  • Initialize LiveSync Database"
+          - "=========================================="
+
+  handlers:
+    - name: Reload systemd user daemon and restart couchdb
+      ansible.builtin.systemd:
+        name: couchdb.service
+        scope: user
+        state: restarted
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'

@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""
+Stirling-PDF On-Demand Proxy
+Starts Stirling-PDF service on first request and proxies traffic
+"""
+import http.server
+import subprocess
+import time
+import sys
+import urllib.request
+import socketserver
+
+SERVICE_NAME = "stirling-pdf.service"
+BACKEND_HOST = "localhost"
+BACKEND_PORT = 8082  # Published port on host (container port 8080 -> host port 8082)
+MAX_START_WAIT = 220  # Stirling-PDF takes ~3.5 minutes to start (with buffer for HTTP server init)
+
+class ProxyHandler(http.server.BaseHTTPRequestHandler):
+    def ensure_service_running(self):
+        """Ensure stirling-pdf service is running"""
+        # Check if already running
+        result = subprocess.run(
+            ["systemctl", "--user", "is-active", SERVICE_NAME],
+            capture_output=True,
+            text=True
+        )
+        
+        if result.returncode == 0:
+            return True
+        
+        # Reset failed state if service is in failed state
+        subprocess.run(
+            ["systemctl", "--user", "reset-failed", SERVICE_NAME],
+            capture_output=True,
+            check=False
+        )
+            
+        # Start the service
+        print(f"Starting {SERVICE_NAME}...", file=sys.stderr)
+        subprocess.run(
+            ["systemctl", "--user", "start", SERVICE_NAME],
+            check=False
+        )
+        
+        # Wait for service to be ready and backend to respond
+        start_time = time.time()
+        while (time.time() - start_time) < MAX_START_WAIT:
+            # Check if service is active
+            result = subprocess.run(
+                ["systemctl", "--user", "is-active", SERVICE_NAME],
+                capture_output=True
+            )
+            if result.returncode == 0:
+                # Service is active, now check if backend is responding
+                try:
+                    urllib.request.urlopen(f"http://{BACKEND_HOST}:{BACKEND_PORT}/", timeout=2)
+                    print(f"{SERVICE_NAME} started and backend is ready", file=sys.stderr)
+                    return True
+                except:
+                    # Backend not ready yet, keep waiting
+                    pass
+            time.sleep(1)
+            
+        print(f"ERROR: {SERVICE_NAME} failed to start or backend not ready", file=sys.stderr)
+        return False
+        
+    def proxy_request(self):
+        """Proxy the request to backend"""
+        if not self.ensure_service_running():
+            self.send_error(503, "Service Unavailable", "Failed to start backend service")
+            return
+            
+        # Build backend URL
+        backend_url = f"http://{BACKEND_HOST}:{BACKEND_PORT}{self.path}"
+        
+        try:
+            # Forward request
+            req = urllib.request.Request(
+                backend_url,
+                method=self.command,
+                headers=dict(self.headers)
+            )
+            
+            # Get content length for POST/PUT
+            content_length = self.headers.get('Content-Length')
+            if content_length:
+                req.data = self.rfile.read(int(content_length))
+                
+            # Make request to backend
+            with urllib.request.urlopen(req, timeout=30) as response:
+                # Send response
+                self.send_response(response.status)
+                for header, value in response.headers.items():
+                    if header.lower() not in ['connection', 'transfer-encoding']:
+                        self.send_header(header, value)
+                self.end_headers()
+                
+                # Stream response body
+                self.wfile.write(response.read())
+                
+        except Exception as e:
+            print(f"Proxy error: {e}", file=sys.stderr)
+            self.send_error(502, "Bad Gateway", str(e))
+            
+    def do_GET(self):
+        self.proxy_request()
+        
+    def do_POST(self):
+        self.proxy_request()
+        
+    def do_PUT(self):
+        self.proxy_request()
+        
+    def do_DELETE(self):
+        self.proxy_request()
+        
+    def do_HEAD(self):
+        self.proxy_request()
+        
+    def log_message(self, format, *args):
+        # Suppress default logging
+        pass
+
+if __name__ == "__main__":
+    PORT = 8083
+    Handler = ProxyHandler
+    
+    with socketserver.ThreadingTCPServer(("", PORT), Handler) as httpd:
+        print(f"Stirling-PDF proxy listening on port {PORT}", file=sys.stderr)
+        httpd.serve_forever()

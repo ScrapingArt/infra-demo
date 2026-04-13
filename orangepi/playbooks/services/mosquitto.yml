@@ -1,0 +1,57 @@
+---
+- name: Configure Mosquitto MQTT Broker
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+  vars:
+      mosquitto_config_dir: '/home/{{ ansible_user }}/mosquitto/config'
+      mosquitto_data_dir: '/home/{{ ansible_user }}/mosquitto/data'
+      mosquitto_log_dir: '/home/{{ ansible_user }}/mosquitto/log'
+      mosquitto_owner: '{{ ansible_user }}'
+      mosquitto_group: '{{ ansible_user }}'
+  tasks:
+      - name: Ensure Mosquitto directories exist
+        ansible.builtin.file:
+            path: '{{ item }}'
+            state: directory
+            owner: '{{ mosquitto_owner }}'
+            group: '{{ mosquitto_group }}'
+            mode: '0755'
+        loop:
+            - '{{ mosquitto_config_dir }}'
+            - '{{ mosquitto_data_dir }}'
+            - '{{ mosquitto_log_dir }}'
+
+      - name: Create Mosquitto configuration file
+        ansible.builtin.template:
+            src: ../../templates/mosquitto.conf.j2
+            dest: '{{ mosquitto_config_dir }}/mosquitto.conf'
+            owner: '{{ mosquitto_owner }}'
+            group: '{{ mosquitto_group }}'
+            mode: '0644'
+        notify: Restart mosquitto
+
+      - name: Create password file for MQTT users
+        ansible.builtin.shell:
+            cmd: |
+                podman run --rm -v {{ mosquitto_config_dir }}:/mosquitto/config:Z docker.io/eclipse-mosquitto:latest mosquitto_passwd -b -c /mosquitto/config/passwd {{ mqtt_user | quote }} {{ mqtt_pass | quote }}
+            creates: '{{ mosquitto_config_dir }}/passwd'
+        become: true
+        become_user: '{{ ansible_user }}'
+
+      - name: Set correct permissions on password file
+        ansible.builtin.file:
+            path: '{{ mosquitto_config_dir }}/passwd'
+            owner: '{{ mosquitto_owner }}'
+            group: '{{ mosquitto_group }}'
+            mode: '0600'
+
+  handlers:
+      - name: Restart mosquitto
+        ansible.builtin.systemd:
+            name: mosquitto
+            state: restarted
+            scope: user
+        become: true
+        become_user: '{{ ansible_user }}'

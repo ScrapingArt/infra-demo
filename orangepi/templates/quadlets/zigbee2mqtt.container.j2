@@ -1,0 +1,29 @@
+[Unit]
+Description=Zigbee2MQTT container
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=zigbee2mqtt
+Image=docker.io/koenkk/zigbee2mqtt:latest
+AutoUpdate=image
+
+# Network
+Network=proxy.network
+IP=10.101.2.5
+
+Environment=TZ=Europe/Paris
+Volume=%h/zigbee2mqtt/data:/app/data:Z
+Volume=/run/udev:/run/udev:ro
+
+# Add the Zigbee USB device
+# The udev rule on the host grants the necessary permissions
+AddDevice=/dev/serial/by-id/usb-Itead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_V2_00ea42644853ef11a07c24e0174bec31-if00-port0:/dev/ttyUSB0:rw
+
+PublishPort=8080
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

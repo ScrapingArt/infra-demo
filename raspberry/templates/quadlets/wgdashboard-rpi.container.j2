@@ -1,0 +1,52 @@
+[Unit]
+Description=WireGuard Dashboard Server (RPi)
+After=network-online.target rpi.network.service
+Wants=network-online.target rpi.network.service
+
+[Container]
+ContainerName=wgdashboard
+Image=docker.io/donaldzou/wgdashboard:latest
+AutoUpdate=image
+
+Network=rpi.network
+IP=10.102.10.3
+
+# Port Publishing
+# Management API (accessible via WireGuard from OrangePi)
+PublishPort=10086:10086
+# WireGuard VPN ports (wg0: 51820, wg1: 51821)
+PublishPort=51820:51820/udp
+PublishPort=51821:51821/udp
+
+Environment=WG_CONF_DIR=/etc/wireguard
+Environment=WG_INTERFACE_NAME=wg1
+Environment=PORT=10086
+Environment=TZ=Europe/Paris
+Environment=global_remote_endpoint={{ rpi_public_ip_placeholder }}:51821
+Environment=global_dns=10.101.10.2
+Environment=username={{ wgdashboard_user_rpi }}
+Environment=password={{ wgdashboard_pass_rpi }}
+Environment=welcome_session=false
+
+# Sysctl: enable IPv4 forwarding (required for WireGuard peer internet access)
+PodmanArgs=--sysctl net.ipv4.ip_forward=1
+# Sysctl to disable IPv6 (force IPv4-only for peer generation)
+PodmanArgs=--sysctl net.ipv6.conf.all.disable_ipv6=1
+PodmanArgs=--sysctl net.ipv6.conf.default.disable_ipv6=1
+
+Volume=%h/wireguard/config:/data:Z
+Volume=%h/wireguard/etc-wireguard:/etc/wireguard:Z
+
+AddCapability=NET_ADMIN
+AddDevice=/dev/net/tun
+SecurityLabelDisable=true
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+# CRITICAL: Memory limit for 1GB RPi (150M for WGDashboard)
+MemoryMax=150M
+MemorySwapMax=0
+
+[Install]
+WantedBy=default.target

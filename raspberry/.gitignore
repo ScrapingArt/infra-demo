@@ -1,0 +1,10 @@
+.ansible
+.cursor
+.DS_Store
+.env
+.env.local
+.vault_pass
+*.log
+*.retry
+inventory.ini
+secrets.yml

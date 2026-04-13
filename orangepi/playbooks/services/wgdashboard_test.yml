@@ -1,0 +1,210 @@
+---
+- name: Test WireGuard Dashboard Deployment
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+
+  tasks:
+      - name: Check if WGDashboard service exists
+        ansible.builtin.systemd:
+            name: wgdashboard.service
+        register: wgdashboard_service
+        failed_when: false
+
+      - name: Verify WGDashboard service is running
+        ansible.builtin.systemd:
+            name: wgdashboard.service
+            state: started
+        register: service_status
+        failed_when: service_status.failed
+        changed_when: false
+
+      - name: Display service status
+        ansible.builtin.debug:
+            msg: '✓ WGDashboard service is {{ service_status.status.ActiveState }}'
+
+      - name: Check if WireGuard kernel module is loaded
+        ansible.builtin.command:
+            cmd: lsmod
+        register: lsmod_output
+        changed_when: false
+
+      - name: Verify WireGuard kernel module
+        ansible.builtin.assert:
+            that:
+                - '"wireguard" in lsmod_output.stdout'
+            success_msg: '✓ WireGuard kernel module is loaded'
+            fail_msg: '✗ WireGuard kernel module is NOT loaded'
+
+      - name: Check if WireGuard interface exists
+        ansible.builtin.command:
+            cmd: wg show wg0
+        register: wg_interface
+        changed_when: false
+        failed_when: false
+
+      - name: Verify WireGuard interface status
+        ansible.builtin.debug:
+            msg: '{{ "✓ WireGuard interface wg0 exists" if wg_interface.rc == 0 else "⚠ WireGuard interface wg0 not found (may not be initialized yet)" }}'
+
+      - name: Check WGDashboard HTTP endpoint
+        ansible.builtin.uri:
+            url: 'http://localhost:10086'
+            method: GET
+            status_code: 200
+            timeout: 10
+        register: wgdashboard_http
+        retries: 3
+        delay: 5
+        until: wgdashboard_http.status == 200
+
+      - name: Display HTTP endpoint status
+        ansible.builtin.debug:
+            msg: '✓ WGDashboard HTTP endpoint is responding on port 10086'
+
+      - name: Check if WGDashboard container is running
+        ansible.builtin.command:
+            cmd: podman ps -a --filter name=wgdashboard --format json
+        register: wgdashboard_container
+        changed_when: false
+
+      - name: Parse container status
+        ansible.builtin.set_fact:
+            container_info: '{{ wgdashboard_container.stdout | from_json | first }}'
+
+      - name: Verify container is running
+        ansible.builtin.assert:
+            that:
+                - 'container_info.State == "running"'
+            success_msg: '✓ WGDashboard container is running'
+            fail_msg: '✗ WGDashboard container is not running: {{ container_info.State }}'
+
+      - name: Test network connectivity to Pi-hole from WGDashboard
+        ansible.builtin.command:
+            cmd: podman exec wgdashboard ping -c 3 10.101.10.2
+        register: pihole_ping
+        changed_when: false
+        failed_when: false
+
+      - name: Verify Pi-hole connectivity
+        ansible.builtin.debug:
+            msg: '{{ "✓ WGDashboard can reach Pi-hole (10.101.10.2)" if pihole_ping.rc == 0 else "✗ Cannot reach Pi-hole from WGDashboard" }}'
+
+      - name: Check IP forwarding is enabled
+        ansible.builtin.command:
+            cmd: sysctl net.ipv4.ip_forward
+        register: ip_forward_status
+        changed_when: false
+
+      - name: Verify IP forwarding
+        ansible.builtin.assert:
+            that:
+                - '"net.ipv4.ip_forward = 1" in ip_forward_status.stdout'
+            success_msg: '✓ IP forwarding is enabled for VPN routing'
+            fail_msg: '✗ IP forwarding is disabled'
+
+      - name: Check firewall rules for WireGuard
+        ansible.builtin.command:
+            cmd: ufw status
+        register: ufw_status
+        changed_when: false
+
+      - name: Verify firewall ports
+        ansible.builtin.assert:
+            that:
+                - '"51820/udp" in ufw_status.stdout or "51820" in ufw_status.stdout'
+                - '"10086" in ufw_status.stdout or "10086/tcp" in ufw_status.stdout'
+            success_msg: '✓ Firewall rules allow WireGuard ports (51820/udp, 10086/tcp)'
+            fail_msg: '⚠ Some firewall rules may be missing'
+        failed_when: false
+
+      - name: Check if endpoint update script exists
+        ansible.builtin.stat:
+            path: '/home/{{ ansible_user }}/scripts/wg-endpoint-update.sh'
+        register: update_script
+
+      - name: Verify update script
+        ansible.builtin.assert:
+            that:
+                - update_script.stat.exists
+                - update_script.stat.executable
+            success_msg: '✓ Endpoint update script exists and is executable'
+            fail_msg: '✗ Endpoint update script is missing or not executable'
+
+      - name: Check if cron job exists for endpoint updates
+        ansible.builtin.command:
+            cmd: crontab -l -u {{ ansible_user }}
+        register: crontab_list
+        changed_when: false
+        failed_when: false
+
+      - name: Verify cron job
+        ansible.builtin.debug:
+            msg: '{{ "✓ Cron job for endpoint updates is configured" if "wg-endpoint-update" in crontab_list.stdout else "⚠ Cron job may not be configured" }}'
+
+      - name: Detect current public IPv4
+        ansible.builtin.uri:
+            url: 'https://api.ipify.org'
+            return_content: yes
+        register: public_ip
+
+      - name: Display public IP
+        ansible.builtin.debug:
+            msg: 'Current public IPv4: {{ public_ip.content | trim }}'
+
+      - name: Check if stored IP file exists
+        ansible.builtin.stat:
+            path: '/home/{{ ansible_user }}/wireguard/.current_public_ip'
+        register: stored_ip_file
+
+      - name: Read stored IP if exists
+        ansible.builtin.slurp:
+            path: '/home/{{ ansible_user }}/wireguard/.current_public_ip'
+        register: stored_ip_content
+        when: stored_ip_file.stat.exists
+
+      - name: Compare IPs
+        ansible.builtin.debug:
+            msg: '{{ "✓ Stored IP matches current IP" if (stored_ip_content.content | b64decode | trim) == (public_ip.content | trim) else "⚠ Stored IP differs from current IP" }}'
+        when: stored_ip_file.stat.exists
+
+      - name: Check WGDashboard configuration directory
+        ansible.builtin.stat:
+            path: '/home/{{ ansible_user }}/wireguard/config'
+        register: wg_config_dir
+
+      - name: Verify config directory
+        ansible.builtin.assert:
+            that:
+                - wg_config_dir.stat.exists
+                - wg_config_dir.stat.isdir
+            success_msg: '✓ WireGuard configuration directory exists'
+            fail_msg: '✗ WireGuard configuration directory is missing'
+
+      - name: Generate test summary
+        ansible.builtin.debug:
+            msg:
+                - '═══════════════════════════════════════════════════════'
+                - '         WireGuard Dashboard Test Summary'
+                - '═══════════════════════════════════════════════════════'
+                - 'Service Status: {{ service_status.status.ActiveState }}'
+                - 'Container Status: {{ container_info.State }}'
+                - 'WireGuard Module: Loaded'
+                - 'HTTP Endpoint: Responding'
+                - 'Pi-hole Connectivity: {{ "OK" if pihole_ping.rc == 0 else "Failed" }}'
+                - 'IP Forwarding: Enabled'
+                - 'Firewall: Configured'
+                - 'Public IP: {{ public_ip.content | trim }}'
+                - '═══════════════════════════════════════════════════════'
+                - ''
+                - 'Access WGDashboard at:'
+                - '  Local: http://{{ lan_ip | default("192.168.72.10") }}:10086'
+                - '  Remote: https://wg.{{ domain }}'
+                - ''
+                - 'Next steps:'
+                - '  1. Login to WGDashboard'
+                - '  2. Create a peer for your mobile device'
+                - '  3. Download the configuration'
+                - '  4. Test VPN connection'
+                - '═══════════════════════════════════════════════════════'

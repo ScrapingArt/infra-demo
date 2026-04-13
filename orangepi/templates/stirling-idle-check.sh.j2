@@ -1,0 +1,54 @@
+#!/bin/bash
+# Stirling-PDF Idle Checker
+# Checks if the container has been idle and stops it to save resources
+
+IDLE_TIMEOUT=600  # 10 minutes in seconds
+CONTAINER_NAME="stirling-pdf"
+
+# Check if container is running
+if ! podman ps --format "{{ '{{' }}.Names{{ '}}' }}" | grep -q "^${CONTAINER_NAME}$"; then
+    # Container is not running, nothing to do
+    exit 0
+fi
+
+# Get container start time (in epoch seconds)
+CONTAINER_START=$(podman inspect --format='{{ '{{' }}.State.StartedAt{{ '}}' }}' ${CONTAINER_NAME})
+# Parse the timestamp - podman outputs: 2026-02-15 19:00:11.723783296 +0100 CET
+# Extract just date and time, remove nanoseconds
+CONTAINER_START_CLEAN=$(echo "${CONTAINER_START}" | cut -d" " -f1,2 | sed 's/\.[0-9]*//')
+CONTAINER_START_EPOCH=$(date -d "${CONTAINER_START_CLEAN}" +%s 2>/dev/null)
+
+# Fallback if date parsing fails
+if [ -z "${CONTAINER_START_EPOCH}" ] || [ "${CONTAINER_START_EPOCH}" = "0" ]; then
+    # Can't determine start time, exit safely
+    exit 0
+fi
+
+# Get current time
+CURRENT_EPOCH=$(date +%s)
+
+# Calculate uptime
+UPTIME=$((CURRENT_EPOCH - CONTAINER_START_EPOCH))
+
+# If container has been running for less than IDLE_TIMEOUT, don't stop it yet
+if [ ${UPTIME} -lt ${IDLE_TIMEOUT} ]; then
+    exit 0
+fi
+
+# Check for recent network activity by inspecting container logs for the last 10 minutes
+# Look for HTTP requests in the logs
+RECENT_ACTIVITY=$(podman logs --since=10m ${CONTAINER_NAME} 2>&1 | grep -cE "GET|POST|PUT|DELETE")
+
+# If grep fails or finds nothing, default to 0
+if [ -z "${RECENT_ACTIVITY}" ]; then
+    RECENT_ACTIVITY=0
+fi
+
+if [ "${RECENT_ACTIVITY}" -eq 0 ]; then
+    # No recent activity detected, stop the container
+    logger -t stirling-pdf-idle "No activity detected for ${UPTIME} seconds, stopping container"
+    systemctl --user stop stirling-pdf.service
+else
+    # Activity detected, keep running
+    logger -t stirling-pdf-idle "Activity detected (${RECENT_ACTIVITY} requests), keeping container running"
+fi

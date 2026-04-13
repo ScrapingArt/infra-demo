@@ -1,0 +1,32 @@
+# Home Assistant integration
+homeassistant: true
+
+# Allow new devices to join the network
+permit_join: true
+
+# MQTT settings
+mqtt:
+  base_topic: zigbee2mqtt
+  server: 'mqtt://10.101.2.4:1883'
+  user: '{{ mqtt_user }}'
+  password: '{{ mqtt_pass }}'
+
+# Serial port settings for the Zigbee dongle
+serial:
+  port: /dev/ttyUSB0
+  adapter: ember  # SONOFF Zigbee 3.0 USB Dongle Plus (ZBDongle-E) — EmberZNet
+
+# Advanced settings
+advanced:
+  log_level: info
+  log_output:
+    - console
+  channel: 11 # Default Zigbee channel
+
+# Zigbee2MQTT frontend (web UI)
+frontend:
+  port: 8080 # This is the internal port, it will be mapped to 8090 on the host
+  auth_token: '{{ mqtt_pass }}'
+
+# Enable Home Assistant legacy entity attributes if needed
+homeassistant_legacy_entity_attributes: false

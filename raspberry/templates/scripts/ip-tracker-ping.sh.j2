@@ -1,0 +1,19 @@
+#!/bin/bash
+# IP Tracker "phone home" script for Raspberry Pi
+# Logs RPi's public IP to OrangePi's ip-tracker service
+
+TRACKER_URL="https://ping.{{ public_domain | default('example.com') }}"
+AUTH_USER="{{ ip_tracker_user }}"
+AUTH_PASS="{{ ip_tracker_pass | b64encode }}"
+
+# Ping ip-tracker with authentication (force IPv4)
+curl -4 -s -u "${AUTH_USER}:$(echo ${AUTH_PASS} | base64 -d)" \
+  -H "X-Device-Name: raspberry-pi-remote" \
+  -H "User-Agent: RPi-IP-Tracker/1.0" \
+  "${TRACKER_URL}" >> /home/{{ ansible_user }}/ip-tracker-ping.log 2>&1
+
+# Keep log file under 1MB
+LOG_FILE="/home/{{ ansible_user }}/ip-tracker-ping.log"
+if [ -f "$LOG_FILE" ] && [ $(stat -f%z "$LOG_FILE" 2>/dev/null || stat -c%s "$LOG_FILE") -gt 1048576 ]; then
+  tail -n 100 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+fi

@@ -1,0 +1,48 @@
+---
+- name: Configure Zigbee2MQTT
+  hosts: all
+  become: true
+  vars_files:
+    - ../../secrets.yml
+  vars:
+    user_uid: ""
+  tasks:
+    - name: Get UID for the user
+      ansible.builtin.command:
+        cmd: id -u {{ ansible_user }}
+      check_mode: false
+      register: user_uid_output
+      changed_when: false
+
+    - name: Set user_uid fact
+      ansible.builtin.set_fact:
+        user_uid: '{{ user_uid_output.stdout }}'
+
+    - name: Ensure Zigbee2MQTT data directory exists
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/zigbee2mqtt/data'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Template Zigbee2MQTT configuration file
+      ansible.builtin.template:
+        src: ../../templates/zigbee2mqtt_config.yaml.j2
+        dest: '/home/{{ ansible_user }}/zigbee2mqtt/data/configuration.yaml'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+      notify: Restart zigbee2mqtt service
+
+  handlers:
+    - name: Restart zigbee2mqtt service
+      ansible.builtin.systemd:
+        name: zigbee2mqtt.service
+        scope: user
+        state: restarted
+        enabled: true
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+      become: true
+      become_user: '{{ ansible_user }}'

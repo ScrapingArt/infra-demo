@@ -1,0 +1,10 @@
+# Set ACL for USB serial devices to allow rootless Podman access
+# This allows the {{ ansible_user }} user to access USB serial devices without root privileges
+
+# Sonoff Zigbee 3.0 USB Dongle Plus V2 (Silicon Labs CP2102N)
+# Set ACL on both the device and the by-id symlink
+# idVendor=10c4, idProduct=ea60, serial=00ea42644853ef11a07c24e0174bec31
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ATTRS{serial}=="00ea42644853ef11a07c24e0174bec31", MODE="0660", TAG+="uaccess", RUN+="/bin/sh -c '/usr/bin/setfacl -m u:{{ ansible_user }}:rw $env{DEVNAME}; sleep 0.5; for link in /dev/serial/by-id/*$env{ID_SERIAL}*; do [ -e \"$link\" ] && /usr/bin/setfacl -m u:{{ ansible_user }}:rw \"$link\"; done'"
+
+# Generic rule for all USB serial devices (optional, comment out if too permissive)
+# SUBSYSTEM=="tty", KERNEL=="ttyUSB[0-9]*", MODE="0660", TAG+="uaccess", RUN+="/usr/bin/setfacl -m u:{{ ansible_user }}:rw $env{DEVNAME}"

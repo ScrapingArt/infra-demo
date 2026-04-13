@@ -1,0 +1,22 @@
+[Unit]
+Description=IP Tracker container
+After=network-online.target
+
+[Container]
+ContainerName=ip-tracker
+Image=docker.io/nginx:alpine
+AutoUpdate=image
+
+# Network
+Network=proxy.network
+IP=10.101.2.11
+
+Volume=%h/ip-tracker/logs:/var/log/nginx:z
+Volume=%h/ip-tracker/nginx.conf:/etc/nginx/nginx.conf:ro,z
+Volume=%h/ip-tracker/htpasswd:/etc/nginx/.htpasswd:ro,z
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

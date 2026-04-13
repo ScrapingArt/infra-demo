@@ -1,0 +1,29 @@
+[Unit]
+Description=Nginx Proxy Manager container
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+ContainerName=nginx-proxy-manager
+Image=docker.io/jc21/nginx-proxy-manager:latest
+AutoUpdate=image
+
+# Network Configuration (both networks need PodmanArgs for static IPs)
+PodmanArgs=--network systemd-proxy:ip=10.101.2.2
+PodmanArgs=--network systemd-infra:ip=10.101.10.4
+
+PublishPort=80:80
+PublishPort=443:443
+PublishPort=81:81
+
+Environment=TZ=Europe/Paris
+
+Volume=%h/nginx-proxy-manager/data:/data:z
+Volume=%h/nginx-proxy-manager/letsencrypt:/etc/letsencrypt:z
+Volume=%h/certbot/etc/letsencrypt/live:/etc/certbot-certs:ro,z
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

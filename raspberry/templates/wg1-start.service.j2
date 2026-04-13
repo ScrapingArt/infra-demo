@@ -1,0 +1,14 @@
+[Unit]
+Description=Start wg1 interface in WGDashboard container
+After=wgdashboard.service
+Requires=wgdashboard.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Wait for WGDashboard (gunicorn) to be fully initialized before starting wg1
+ExecStartPre=/usr/bin/sleep 65
+ExecStart=/usr/bin/sh -c 'podman exec wgdashboard wg-quick up wg1 2>&1; podman exec wgdashboard sh -c "echo nameserver 10.101.10.2 > /etc/resolv.conf"'
+
+[Install]
+WantedBy=default.target

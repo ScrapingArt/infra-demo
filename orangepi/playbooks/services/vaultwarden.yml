@@ -1,0 +1,109 @@
+---
+- name: Deploy Vaultwarden Password Manager
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+
+  tasks:
+      - name: Get UID for the user
+        ansible.builtin.command:
+            cmd: id -u {{ ansible_user }}
+        check_mode: false
+        register: user_uid_output
+        changed_when: false
+
+      - name: Set user_uid fact
+        ansible.builtin.set_fact:
+            user_uid: '{{ user_uid_output.stdout }}'
+
+      - name: Ensure Vaultwarden data directory exists
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/vaultwarden/data'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Template Vaultwarden Quadlet container unit
+        ansible.builtin.template:
+            src: ../../templates/quadlets/vaultwarden.container.j2
+            dest: '/home/{{ ansible_user }}/.config/containers/systemd/vaultwarden.container'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        notify: Reload systemd user daemon and restart vaultwarden
+
+      - name: Pull vaultwarden image
+        ansible.builtin.command:
+            cmd: podman pull docker.io/vaultwarden/server:latest
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        changed_when: false
+
+      - name: Flush handlers to start/restart vaultwarden
+        meta: flush_handlers
+
+      - name: Ensure Vaultwarden service is started and enabled
+        ansible.builtin.systemd:
+            name: vaultwarden.service
+            scope: user
+            state: started
+            enabled: true
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+      - name: Wait for Vaultwarden to be ready
+        ansible.builtin.command:
+            cmd: podman exec vaultwarden curl -s -o /dev/null -w "%{http_code}" http://localhost/alive
+        register: vaultwarden_ready
+        until: vaultwarden_ready.stdout == '200'
+        retries: 15
+        delay: 3
+        changed_when: false
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+      - name: Smoke check — verify Vaultwarden API config endpoint
+        ansible.builtin.command:
+            cmd: podman exec vaultwarden curl -s -o /dev/null -w "%{http_code}" http://localhost/api/config
+        register: vaultwarden_api
+        changed_when: false
+        failed_when: vaultwarden_api.stdout != '200'
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+      - name: Report Vaultwarden API smoke check result
+        ansible.builtin.debug:
+            msg: 'Vaultwarden API config endpoint returned {{ vaultwarden_api.stdout }} — service is operational'
+
+  handlers:
+      - name: Reload systemd user daemon and restart vaultwarden
+        block:
+            - name: Reload systemd user daemon
+              ansible.builtin.systemd:
+                  scope: user
+                  daemon_reload: true
+              environment:
+                  XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+              become: true
+              become_user: '{{ ansible_user }}'
+
+            - name: Restart vaultwarden service
+              ansible.builtin.systemd:
+                  name: vaultwarden.service
+                  scope: user
+                  state: restarted
+                  enabled: true
+              become: true
+              become_user: '{{ ansible_user }}'
+              environment:
+                  XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'

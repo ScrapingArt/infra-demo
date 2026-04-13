@@ -1,0 +1,32 @@
+#!/bin/bash
+# Stirling-PDF On-Demand Starter
+# Ensures Stirling-PDF is running before proxying traffic
+
+SERVICE_NAME="stirling-pdf.service"
+MAX_WAIT=30
+WAIT_INTERVAL=2
+
+# Check if service is already running
+if systemctl --user is-active --quiet "${SERVICE_NAME}"; then
+    # Service is running, exit success
+    exit 0
+fi
+
+# Service is not running, start it
+logger -t stirling-start "Starting ${SERVICE_NAME} on-demand"
+systemctl --user start "${SERVICE_NAME}"
+
+# Wait for service to become active
+WAITED=0
+while [ ${WAITED} -lt ${MAX_WAIT} ]; do
+    if systemctl --user is-active --quiet "${SERVICE_NAME}"; then
+        logger -t stirling-start "${SERVICE_NAME} started successfully"
+        exit 0
+    fi
+    sleep ${WAIT_INTERVAL}
+    WAITED=$((WAITED + WAIT_INTERVAL))
+done
+
+# Timeout waiting for service
+logger -t stirling-start "ERROR: ${SERVICE_NAME} failed to start within ${MAX_WAIT} seconds"
+exit 1

@@ -1,0 +1,27 @@
+events {
+    worker_connections 1024;
+}
+
+http {
+    log_format ip_tracking '$time_iso8601 | IP: $remote_addr | Forwarded: $http_x_forwarded_for | User: $http_x_authenticated_user | UA: $http_user_agent';
+    
+    access_log /var/log/nginx/ip-tracker.log ip_tracking;
+    error_log /var/log/nginx/error.log;
+
+    server {
+        listen 80;
+        server_name _;
+
+        location / {
+            # Authentication handled by NPM proxy
+            add_header Content-Type text/plain;
+            return 200 "IP logged: $remote_addr\nForwarded: $http_x_forwarded_for\nTime: $time_iso8601\n";
+        }
+
+        location /health {
+            auth_basic off;
+            add_header Content-Type text/plain;
+            return 200 "OK\n";
+        }
+    }
+}

@@ -1,0 +1,30 @@
+[Unit]
+Description=Home Assistant container
+After=network-online.target proxy.network.service
+Wants=network-online.target proxy.network.service
+
+[Container]
+ContainerName=homeassistant
+Image=ghcr.io/home-assistant/home-assistant:stable
+AutoUpdate=image
+
+# Network Configuration (both networks need PodmanArgs for static IPs)
+PodmanArgs=--network systemd-infra:ip=10.101.10.6
+PodmanArgs=--network systemd-proxy:ip=10.101.2.3
+
+# Required capabilities for network discovery and ping
+AddCapability=CAP_NET_RAW
+AddCapability=CAP_NET_BIND_SERVICE
+
+Environment=TZ=Europe/Paris
+Environment=PUID={{ user_uid }}
+Environment=PGID={{ user_uid }}
+Volume=%h/homeassistant/config:/config:Z
+#AddDevice=/dev/serial/by-id/usb-Itead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_V2_00ea42644853ef11a07c24e0174bec31-if00-port0:/dev/ttyUSB0:rw
+PublishPort=8123
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

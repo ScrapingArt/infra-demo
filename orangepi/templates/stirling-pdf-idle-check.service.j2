@@ -1,0 +1,7 @@
+[Unit]
+Description=Stirling-PDF Idle Check
+After=stirling-pdf.service
+
+[Service]
+Type=oneshot
+ExecStart=/home/{{ ansible_user }}/stirling-pdf/idle-check.sh

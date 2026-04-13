@@ -1,0 +1,27 @@
+[Unit]
+Description=Vaultwarden Password Manager
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/vaultwarden/server:latest
+ContainerName=vaultwarden
+Environment=ADMIN_TOKEN={{ vaultwarden_admin_token }}
+Environment=WEBSOCKET_ENABLED=true
+Environment=SIGNUPS_ALLOWED=false
+Volume=%h/vaultwarden/data:/data:Z
+Network=proxy.network
+IP=10.101.2.15
+AutoUpdate=registry
+HealthCmd=curl -f http://localhost:80/alive || exit 1
+HealthInterval=30s
+HealthRetries=3
+HealthStartPeriod=15s
+HealthTimeout=5s
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=70
+
+[Install]
+WantedBy=default.target

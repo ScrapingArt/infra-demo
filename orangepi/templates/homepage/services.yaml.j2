@@ -1,0 +1,85 @@
+# Homepage services.yaml configuration
+- Infrastructure:
+    - Pi-hole:
+        icon: pi-hole.svg
+        href: https://pihole.{{ public_domain | default('example.com') }}
+        description: DNS Ad-blocker
+        server: podman
+        container: pihole
+    - Nginx Proxy Manager:
+        icon: nginx-proxy-manager.png
+        href: https://nginx.{{ public_domain | default('example.com') }}
+        description: Reverse Proxy
+        server: podman
+        container: nginx-proxy-manager
+    - WireGuard:
+        icon: wireguard.svg
+        href: https://wg.{{ public_domain | default('example.com') }}
+        description: VPN Dashboard
+        server: podman
+        container: wgdashboard
+    - Mosquitto:
+        icon: mosquitto.png
+        description: MQTT Broker
+        server: podman
+        container: mosquitto
+
+- Automation:
+    - Home Assistant:
+        icon: home-assistant.svg
+        href: https://homeassistant.{{ public_domain | default('example.com') }}
+        description: Home Automation
+        server: podman
+        container: homeassistant
+    - Zigbee2MQTT:
+        icon: zigbee2mqtt.png
+        href: https://z2m.{{ public_domain | default('example.com') }}
+        description: Zigbee Bridge
+        server: podman
+        container: zigbee2mqtt
+
+- Tools:
+    - Vaultwarden:
+        icon: vaultwarden.svg
+        href: https://vaultwarden.{{ public_domain | default('example.com') }}
+        description: Password Manager
+        server: podman
+        container: vaultwarden
+    - Baikal:
+        icon: baikal.png
+        href: https://baikal.{{ public_domain | default('example.com') }}
+        description: CalDAV / CardDAV
+        server: podman
+        container: baikal
+    - CouchDB:
+        icon: couchdb.svg
+        href: https://couchdb.{{ public_domain | default('example.com') }}
+        description: Obsidian LiveSync Database
+        server: podman
+        container: couchdb
+    - CopyParty:
+        icon: copyparty.svg
+        href: https://files.{{ public_domain | default('example.com') }}
+        description: File Sharing
+        server: podman
+        container: copyparty
+    - Stirling-PDF:
+        icon: stirling-pdf.png
+        href: https://pdf.{{ public_domain | default('example.com') }}
+        description: PDF Tools
+        server: podman
+        container: stirling-pdf
+
+- Monitoring:
+    - IP Tracker:
+        icon: nginx.svg
+        href: https://ping.{{ public_domain | default('example.com') }}
+        description: IP Logging Service
+        server: podman
+        container: ip-tracker
+    - Homepage:
+        icon: homepage.png
+        href: https://home.{{ public_domain | default('example.com') }}
+        description: Service Dashboard
+        server: podman
+        container: homepage

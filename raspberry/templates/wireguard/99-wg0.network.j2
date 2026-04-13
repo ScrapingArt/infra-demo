@@ -1,0 +1,16 @@
+[Match]
+Name=wg0
+
+[Network]
+Address={{ rpi_vpn_ip }}/24
+DNS=10.101.10.2
+IPv4Forwarding=yes
+IPv6Forwarding=yes
+
+[Route]
+Destination=10.55.55.0/24
+Scope=link
+
+[Route]
+Destination=10.89.0.0/16
+Gateway=10.55.55.1

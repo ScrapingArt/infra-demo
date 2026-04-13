@@ -1,0 +1,17 @@
+[Unit]
+Description=Stirling-PDF Document Manipulation Service
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=docker.io/frooodle/s-pdf:latest
+ContainerName=stirling-pdf
+Network=proxy.network
+IP=10.101.2.12
+Environment=TZ=Europe/Paris
+EnvironmentFile=%h/stirling-pdf/.env
+Volume=%h/stirling-pdf/configs:/configs:Z
+Volume=%h/stirling-pdf/customFiles:/customFiles:Z
+Volume=%h/stirling-pdf/trainingData:/usr/share/tessdata:Z
+PublishPort=8082:8080
+AutoUpdate=registry

@@ -1,0 +1,84 @@
+---
+- name: Configure WireGuard VPN Client on Raspberry Pi
+  hosts: raspberry
+  become: true
+  vars_files:
+    - ../../secrets.yml
+  tasks:
+    - name: Install WireGuard
+      ansible.builtin.apt:
+        name:
+          - wireguard
+          - wireguard-tools
+        state: present
+        update_cache: true
+
+    - name: Ensure wireguard config directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/network
+        state: directory
+        mode: '0755'
+
+    - name: Ensure wireguard key directory exists
+      ansible.builtin.file:
+        path: /etc/wireguard
+        state: directory
+        mode: '0700'
+
+    - name: Write WireGuard private key from secrets
+      ansible.builtin.copy:
+        content: "{{ rpi_wg_privkey }}"
+        dest: /etc/wireguard/privatekey
+        mode: '0600'
+
+    - name: Calculate public key from private key
+      ansible.builtin.shell: |
+        echo '{{ rpi_wg_privkey }}' | wg pubkey
+      register: rpi_pubkey_output
+      changed_when: false
+
+    - name: Display RPi WireGuard public key
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "RPi WireGuard Public Key:"
+          - "{{ rpi_pubkey_output.stdout }}"
+          - "=========================================="
+          - "This matches OrangePi peer 'raspberry-pi-remote' at IP 10.55.55.20"
+
+    - name: Template systemd-networkd WireGuard netdev
+      ansible.builtin.template:
+        src: ../../templates/wireguard/99-wg0.netdev.j2
+        dest: /etc/systemd/network/99-wg0.netdev
+        mode: '0644'
+
+    - name: Template systemd-networkd WireGuard network
+      ansible.builtin.template:
+        src: ../../templates/wireguard/99-wg0.network.j2
+        dest: /etc/systemd/network/99-wg0.network
+        mode: '0644'
+
+    - name: Enable and start systemd-networkd
+      ansible.builtin.systemd:
+        name: systemd-networkd
+        state: restarted
+        enabled: true
+
+    - name: Wait for WireGuard interface to come up
+      ansible.builtin.wait_for:
+        timeout: 10
+      delegate_to: localhost
+      become: false
+
+    - name: Verify WireGuard connection
+      ansible.builtin.command:
+        cmd: wg show wg0
+      register: wg_status
+      changed_when: false
+      failed_when: false
+
+    - name: Display WireGuard status
+      ansible.builtin.debug:
+        msg:
+          - "WireGuard Status:"
+          - "{{ wg_status.stdout_lines }}"

@@ -1,0 +1,220 @@
+---
+- name: Update CopyParty Configuration
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+  vars:
+      copyparty_config_path: '/home/{{ ansible_user }}/copyparty/config/copyparty.conf'
+      copyparty_base_url: 'http://localhost:3923'
+      copyparty_shr_vpath: '/shr'
+      copyparty_validation_share_key: 'phase2-shr-check'
+      copyparty_validation_revival_share_key: 'phase2-revive-check'
+      copyparty_validation_expiry_minutes: '5'
+      copyparty_validation_revival_expiry_minutes: '1'
+      copyparty_validation_source_vpath: '/priv/'
+      copyparty_volume_vpaths:
+        - '/'
+        - '/user'
+        - '/priv'
+  tasks:
+      - name: Get UID for the user
+        ansible.builtin.command:
+            cmd: id -u {{ ansible_user }}
+        check_mode: false
+        register: user_uid_output
+        changed_when: false
+
+      - name: Set user_uid fact
+        ansible.builtin.set_fact:
+            user_uid: '{{ user_uid_output.stdout }}'
+
+      - name: Validate shr path does not overlap existing volume mount points
+        ansible.builtin.assert:
+            that:
+                - copyparty_shr_vpath not in copyparty_volume_vpaths
+            fail_msg: >-
+                Copyparty shr path {{ copyparty_shr_vpath }} conflicts with an existing
+                volume mount point. Choose a unique top-level virtual path.
+            success_msg: >-
+                Copyparty shr path {{ copyparty_shr_vpath }} is unique across configured
+                volume mount points.
+
+      - name: Ensure copyparty config directory exists
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/copyparty/config'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Update copyparty configuration from template
+        ansible.builtin.template:
+            src: ../../templates/copyparty.conf.j2
+            dest: '{{ copyparty_config_path }}'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        register: copyparty_config_updated
+
+      - name: Ensure copyparty directories exist with correct permissions
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/copyparty/{{ item.path }}'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '{{ item.mode }}'
+        loop:
+            - { path: 'http', mode: '0755' }
+            - { path: 'http/.hist', mode: '0755' }
+            - { path: 'http/priv', mode: '0755' }
+            - { path: 'data', mode: '0755' }
+            - { path: 'log', mode: '0755' }
+
+      - name: Restart copyparty service if config changed
+        ansible.builtin.systemd:
+            name: copyparty.service
+            scope: user
+            state: restarted
+            enabled: true
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        when: copyparty_config_updated.changed
+
+      - name: Ensure copyparty service is started and enabled
+        ansible.builtin.systemd:
+            name: copyparty.service
+            scope: user
+            state: started
+            enabled: true
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+      - name: Display copyparty container status
+        ansible.builtin.command:
+            cmd: podman ps -f name=copyparty
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+          XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        register: copyparty_status
+        changed_when: false
+
+      - name: Show copyparty status
+        ansible.builtin.debug:
+            var: copyparty_status.stdout_lines
+
+      - name: Validate share lifecycle and access controls
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        block:
+            - name: Wait for CopyParty HTTP endpoint to respond
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; print(urllib.request.urlopen('{{ copyparty_base_url }}/', timeout=5).status)"
+              register: copyparty_http_ready
+              until: copyparty_http_ready.rc == 0
+              retries: 15
+              delay: 2
+              changed_when: false
+
+            - name: Validate anonymous users cannot browse protected /priv volume
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; urllib.request.urlopen('{{ copyparty_base_url }}/priv/', timeout=5)"
+              register: copyparty_priv_anonymous
+              failed_when: copyparty_priv_anonymous.rc == 0
+              changed_when: false
+
+            - name: Validate anonymous users cannot create shares
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import json,urllib.request; u='{{ copyparty_base_url }}/?share'; d={'k':'{{ copyparty_validation_share_key }}-anon','vp':['{{ copyparty_validation_source_vpath }}'],'pw':'','exp':'{{ copyparty_validation_expiry_minutes }}','perms':['read']}; r=urllib.request.Request(u,data=json.dumps(d).encode(),headers={'content-type':'application/json'},method='POST'); print(urllib.request.urlopen(r, timeout=5).status)"
+              register: copyparty_create_anon
+              failed_when: copyparty_create_anon.rc == 0
+              changed_when: false
+
+            - name: Validate authenticated user can create a temporary share
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import json,urllib.request; u='{{ copyparty_base_url }}/?pw={{ copyparty_pass | urlencode }}&share'; d={'k':'{{ copyparty_validation_share_key }}','vp':['{{ copyparty_validation_source_vpath }}'],'pw':'','exp':'{{ copyparty_validation_expiry_minutes }}','perms':['read']}; r=urllib.request.Request(u,data=json.dumps(d).encode(),headers={'content-type':'application/json'},method='POST'); print(urllib.request.urlopen(r, timeout=5).status)"
+              changed_when: false
+              no_log: true
+
+            - name: Validate anonymous access works for generated share URL
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; print(urllib.request.urlopen('{{ copyparty_base_url }}{{ copyparty_shr_vpath }}/{{ copyparty_validation_share_key }}', timeout=5).status)"
+              changed_when: false
+
+            - name: Validate share owner can delete own share
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; u='{{ copyparty_base_url }}/?pw={{ copyparty_pass | urlencode }}&eshare=rm&skey={{ copyparty_validation_share_key }}'; r=urllib.request.Request(u,data=b'',method='POST'); print(urllib.request.urlopen(r, timeout=5).status)"
+              changed_when: false
+              no_log: true
+
+            - name: Validate deleted share URL is no longer accessible
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; urllib.request.urlopen('{{ copyparty_base_url }}{{ copyparty_shr_vpath }}/{{ copyparty_validation_share_key }}', timeout=5)"
+              register: copyparty_deleted_share
+              failed_when: copyparty_deleted_share.rc == 0
+              changed_when: false
+
+            - name: Create short-lived share for expiry and revive validation
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import json,urllib.request; u='{{ copyparty_base_url }}/?pw={{ copyparty_pass | urlencode }}&share'; d={'k':'{{ copyparty_validation_revival_share_key }}','vp':['{{ copyparty_validation_source_vpath }}'],'pw':'','exp':'{{ copyparty_validation_revival_expiry_minutes }}','perms':['read']}; r=urllib.request.Request(u,data=json.dumps(d).encode(),headers={'content-type':'application/json'},method='POST'); print(urllib.request.urlopen(r, timeout=5).status)"
+              changed_when: false
+              no_log: true
+
+            - name: Wait for short-lived share to expire
+              ansible.builtin.pause:
+                  seconds: 70
+
+            - name: Validate expired share URL is inaccessible before revive
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; urllib.request.urlopen('{{ copyparty_base_url }}{{ copyparty_shr_vpath }}/{{ copyparty_validation_revival_share_key }}', timeout=5)"
+              register: copyparty_expired_share
+              failed_when: copyparty_expired_share.rc == 0
+              changed_when: false
+
+            - name: Validate owner can revive expired share within shr-rt window
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; u='{{ copyparty_base_url }}/?pw={{ copyparty_pass | urlencode }}&eshare=5&skey={{ copyparty_validation_revival_share_key }}'; r=urllib.request.Request(u,data=b'',method='POST'); print(urllib.request.urlopen(r, timeout=5).status)"
+              changed_when: false
+              no_log: true
+
+            - name: Validate revived share URL is accessible again
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; print(urllib.request.urlopen('{{ copyparty_base_url }}{{ copyparty_shr_vpath }}/{{ copyparty_validation_revival_share_key }}', timeout=5).status)"
+              changed_when: false
+
+            - name: Cleanup revival validation share
+              ansible.builtin.command:
+                  cmd: >-
+                      podman exec copyparty python3 -c
+                      "import urllib.request; u='{{ copyparty_base_url }}/?pw={{ copyparty_pass | urlencode }}&eshare=rm&skey={{ copyparty_validation_revival_share_key }}'; r=urllib.request.Request(u,data=b'',method='POST'); print(urllib.request.urlopen(r, timeout=5).status)"
+              changed_when: false
+              no_log: true

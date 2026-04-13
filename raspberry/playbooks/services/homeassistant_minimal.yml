@@ -1,0 +1,52 @@
+---
+- name: Configure minimal Home Assistant on Raspberry Pi
+  hosts: raspberry
+  become: true
+  become_user: '{{ ansible_user }}'
+  vars_files:
+    - ../../secrets.yml
+  tasks:
+    - name: Get UID for the user
+      ansible.builtin.command:
+        cmd: id -u {{ ansible_user }}
+      check_mode: false
+      register: user_uid_output
+      changed_when: false
+      become: false
+
+    - name: Set user_uid fact
+      ansible.builtin.set_fact:
+        user_uid: '{{ user_uid_output.stdout }}'
+
+    - name: Wait for Home Assistant to be ready
+      ansible.builtin.uri:
+        url: 'http://10.102.10.2:8123/api/'
+        status_code: [200, 401]
+      register: ha_ready
+      until: ha_ready.status in [200, 401]
+      retries: 30
+      delay: 5
+
+    - name: Template minimal configuration.yaml
+      ansible.builtin.template:
+        src: ../../templates/homeassistant/configuration.yaml.j2
+        dest: '/home/{{ ansible_user }}/homeassistant/config/configuration.yaml'
+        owner: '{{ ansible_user }}'
+        mode: '0644'
+
+    - name: Restart Home Assistant to apply config
+      ansible.builtin.systemd:
+        name: homeassistant.service
+        scope: user
+        state: restarted
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Display Home Assistant info
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "Home Assistant is ready!"
+          - "Local access: http://10.102.10.2:8123"
+          - "External access (via OrangePi NPM): https://ha-rpi.{{ domain }}"
+          - "=========================================="

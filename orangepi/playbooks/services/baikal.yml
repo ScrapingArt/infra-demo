@@ -1,0 +1,361 @@
+---
+- name: Deploy and Configure Baikal CalDAV/CardDAV Server
+  hosts: all
+  become: true
+  vars_files:
+    - ../../secrets.yml
+
+  tasks:
+    - name: Get UID for the user
+      ansible.builtin.command:
+        cmd: id -u {{ ansible_user }}
+      check_mode: false
+      register: user_uid_output
+      changed_when: false
+
+    - name: Set user_uid fact
+      ansible.builtin.set_fact:
+        user_uid: '{{ user_uid_output.stdout }}'
+
+    - name: Stop baikal if running
+      ansible.builtin.command:
+        cmd: podman stop baikal
+      become: true
+      become_user: '{{ ansible_user }}'
+      ignore_errors: true
+
+    - name: Remove baikal container
+      ansible.builtin.command:
+        cmd: podman rm baikal
+      become: true
+      become_user: '{{ ansible_user }}'
+      ignore_errors: true
+
+    - name: Ensure Quadlet systemd directory exists
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/.config/containers/systemd'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+
+    - name: Ensure Baikal data directories exist
+      ansible.builtin.file:
+        path: '/home/{{ ansible_user }}/{{ item }}'
+        state: directory
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0755'
+      loop:
+        - baikal/Specific
+        - baikal/Specific/db
+        - baikal/config
+
+    - name: Template Baikal Quadlet container unit
+      ansible.builtin.template:
+        src: ../../templates/quadlets/baikal.container.j2
+        dest: '/home/{{ ansible_user }}/.config/containers/systemd/baikal.container'
+        owner: '{{ ansible_user }}'
+        group: '{{ ansible_user }}'
+        mode: '0644'
+
+    - name: Pull baikal image
+      ansible.builtin.command:
+        cmd: podman pull docker.io/ckulka/baikal:latest
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Check if Baikal is already configured
+      ansible.builtin.stat:
+        path: '/home/{{ ansible_user }}/baikal/Specific/INSTALL_DISABLED'
+      register: baikal_configured
+
+    - name: Install sqlite3 on host for database management
+      ansible.builtin.apt:
+        name: sqlite3
+        state: present
+        update_cache: false
+
+    - name: Check if Baikal database exists
+      ansible.builtin.stat:
+        path: '/home/{{ ansible_user }}/baikal/Specific/db/db.sqlite'
+      register: baikal_db_exists
+
+    # --- Initial setup block (only runs if not configured) ---
+    - name: Initial Baikal setup
+      when: not baikal_configured.stat.exists
+      block:
+        - name: Generate SHA256 hash for Baikal admin password
+          ansible.builtin.shell:
+            cmd: |
+              python3 << 'PYTHON_EOF'
+              import hashlib
+              import base64
+              # Password is base64 encoded to avoid shell escaping issues with special characters
+              password = base64.b64decode("{{ baikal_pass | b64encode }}").decode('utf-8')
+              # Baikal uses SHA256 hash of "admin:auth_realm:password"
+              hash_string = f"admin:BaikalDAV:{password}"
+              print(hashlib.sha256(hash_string.encode('utf-8')).hexdigest())
+              PYTHON_EOF
+          register: baikal_admin_hash
+          changed_when: false
+
+        - name: Generate encryption key for Baikal
+          ansible.builtin.set_fact:
+            baikal_encryption_key: "{{ lookup('password', '/dev/null chars=ascii_letters,digits length=32') }}"
+
+        - name: Create Baikal YAML configuration
+          ansible.builtin.copy:
+            dest: '/home/{{ ansible_user }}/baikal/config/baikal.yaml'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+            content: |
+              system:
+                configured_version: "0.10.1"
+                timezone: Europe/Paris
+                card_enabled: true
+                cal_enabled: true
+                invite_from: ""
+                dav_auth_type: Digest
+                admin_enabled: true
+                auth_realm: BaikalDAV
+                admin_passwordhash: "{{ baikal_admin_hash.stdout }}"
+                encryption_key: "{{ baikal_encryption_key }}"
+              database:
+                backend: sqlite
+                sqlite_file: /var/www/baikal/Specific/db/db.sqlite
+
+        - name: Create Baikal system config
+          ansible.builtin.copy:
+            dest: '/home/{{ ansible_user }}/baikal/Specific/config.system.php'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+            content: |
+              <?php
+              date_default_timezone_set('Europe/Paris');
+              define('PROJECT_TIMEZONE', 'Europe/Paris');
+              define('BAIKAL_ENCRYPTION_KEY', '{{ baikal_encryption_key }}');
+              define('BAIKAL_CONFIGURED_VERSION', '0.10.1');
+              define('BAIKAL_ADMIN_PASSWORDHASH', '{{ baikal_admin_hash.stdout }}');
+
+        - name: Create Baikal database config (SQLite)
+          ansible.builtin.copy:
+            dest: '/home/{{ ansible_user }}/baikal/Specific/config.php'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+            content: |
+              <?php
+              define('PROJECT_SQLITE_FILE', PROJECT_PATH_SPECIFIC . 'db/db.sqlite');
+              define('BAIKAL_CARD_ENABLED', TRUE);
+              define('BAIKAL_CAL_ENABLED', TRUE);
+              define('BAIKAL_INVITE_FROM', '');
+              define('BAIKAL_DAV_AUTH_TYPE', 'Digest');
+              define('BAIKAL_ADMIN_ENABLED', TRUE);
+
+        - name: Create INSTALL_DISABLED marker file
+          ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/baikal/Specific/INSTALL_DISABLED'
+            state: touch
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+    # --- Database setup block (only runs if database doesn't exist) ---
+    - name: Database setup
+      when: not baikal_db_exists.stat.exists
+      block:
+        - name: Start baikal container temporarily to extract schema
+          ansible.builtin.command:
+            cmd: podman run -d --name baikal-temp docker.io/ckulka/baikal:latest
+          become: true
+          become_user: '{{ ansible_user }}'
+          environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+        - name: Wait for container to start
+          ansible.builtin.pause:
+            seconds: 5
+
+        - name: Extract Baikal database schema from container
+          ansible.builtin.shell:
+            cmd: podman exec baikal-temp cat /var/www/baikal/Core/Resources/Db/SQLite/db.sql > /tmp/baikal_schema.sql
+          become: true
+          become_user: '{{ ansible_user }}'
+          environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+        - name: Stop and remove temporary container
+          ansible.builtin.shell:
+            cmd: podman stop baikal-temp && podman rm baikal-temp
+          become: true
+          become_user: '{{ ansible_user }}'
+          environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+        - name: Initialize Baikal database schema
+          ansible.builtin.shell:
+            cmd: sqlite3 /home/{{ ansible_user }}/baikal/Specific/db/db.sqlite < /tmp/baikal_schema.sql
+          become: true
+          become_user: '{{ ansible_user }}'
+
+        - name: Create Baikal user via direct database manipulation
+          ansible.builtin.shell:
+            cmd: |
+              # Use Python to compute MD5 digest with proper handling of special characters
+              DIGEST=$(python3 << 'PYTHON_EOF'
+              import hashlib
+              import base64
+              user = "{{ baikal_user }}"
+              password = base64.b64decode("{{ baikal_pass | b64encode }}").decode('utf-8')
+              digest_string = f"{user}:BaikalDAV:{password}"
+              print(hashlib.md5(digest_string.encode('utf-8')).hexdigest())
+              PYTHON_EOF
+              )
+              sqlite3 /home/{{ ansible_user }}/baikal/Specific/db/db.sqlite \
+                "INSERT OR IGNORE INTO users (username, digesta1) VALUES ('{{ baikal_user }}', '$DIGEST');"
+          become: true
+          become_user: '{{ ansible_user }}'
+
+        - name: Create SabreDAV principals for user
+          ansible.builtin.shell:
+            cmd: |
+              sqlite3 /home/{{ ansible_user }}/baikal/Specific/db/db.sqlite << 'EOF'
+              INSERT OR IGNORE INTO principals (uri, email, displayname) VALUES ('principals/{{ baikal_user }}', '', '{{ baikal_user }}');
+              INSERT OR IGNORE INTO principals (uri, email, displayname) VALUES ('principals/{{ baikal_user }}/calendar-proxy-read', null, null);
+              INSERT OR IGNORE INTO principals (uri, email, displayname) VALUES ('principals/{{ baikal_user }}/calendar-proxy-write', null, null);
+              EOF
+          become: true
+          become_user: '{{ ansible_user }}'
+
+        - name: Create default calendar for user
+          ansible.builtin.shell:
+            cmd: |
+              sqlite3 /home/{{ ansible_user }}/baikal/Specific/db/db.sqlite << 'EOF'
+              INSERT OR IGNORE INTO calendarinstances (calendarid, principaluri, access, displayname, uri, description, calendarorder, calendarcolor)
+              SELECT 1, 'principals/{{ baikal_user }}', 1, 'Personal', 'personal', 'Personal Calendar', 0, '#3a87ad'
+              WHERE NOT EXISTS (SELECT 1 FROM calendarinstances WHERE principaluri = 'principals/{{ baikal_user }}');
+
+              INSERT OR IGNORE INTO calendars (synctoken, components)
+              SELECT 1, 'VEVENT,VTODO,VJOURNAL'
+              WHERE NOT EXISTS (SELECT 1 FROM calendars WHERE id = 1);
+              EOF
+          become: true
+          become_user: '{{ ansible_user }}'
+
+        - name: Create default addressbook for user
+          ansible.builtin.shell:
+            cmd: |
+              sqlite3 /home/{{ ansible_user }}/baikal/Specific/db/db.sqlite << 'EOF'
+              INSERT OR IGNORE INTO addressbooks (principaluri, displayname, uri, description, synctoken)
+              SELECT 'principals/{{ baikal_user }}', 'Contacts', 'default', 'Default Address Book', 1
+              WHERE NOT EXISTS (SELECT 1 FROM addressbooks WHERE principaluri = 'principals/{{ baikal_user }}');
+              EOF
+          become: true
+          become_user: '{{ ansible_user }}'
+
+        - name: Fix Baikal directory permissions for container access
+          ansible.builtin.shell:
+            cmd: |
+              podman unshare chown -R 33:33 /home/{{ ansible_user }}/baikal/Specific
+              podman unshare chown -R 33:33 /home/{{ ansible_user }}/baikal/config
+          become: true
+          become_user: '{{ ansible_user }}'
+          environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    # --- Start the service ---
+    - name: Reload systemd and start baikal.service
+      ansible.builtin.systemd:
+        name: baikal.service
+        scope: user
+        state: started
+        enabled: true
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+    - name: Wait for Baikal to be ready
+      ansible.builtin.uri:
+        url: 'http://localhost:8085'
+        method: GET
+        return_content: no
+        status_code: 200
+      register: baikal_ready
+      retries: 10
+      delay: 5
+      until: baikal_ready.status == 200
+
+    - name: Display Baikal setup completion
+      ansible.builtin.debug:
+        msg:
+          - "=========================================="
+          - "Baikal CalDAV/CardDAV Server is configured!"
+          - "=========================================="
+          - ""
+          - "AUTOMATED SETUP COMPLETE:"
+          - "  ✓ Admin account configured"
+          - "  ✓ CalDAV user created: {{ baikal_user }}"
+          - "  ✓ Default calendar created: 'Personal'"
+          - "  ✓ Default addressbook created: 'Contacts'"
+          - ""
+          - "ACCESS BAIKAL:"
+          - "  • Web UI: https://baikal.{{ domain }}"
+          - "  • Admin Panel: https://baikal.{{ domain }}/admin/"
+          - "  • Admin Username: admin"
+          - "  • Admin Password: (from secrets.yml: baikal_pass)"
+          - ""
+          - "CALDAV/CARDDAV USER:"
+          - "  • Username: {{ baikal_user }}"
+          - "  • Password: (from secrets.yml: baikal_pass)"
+          - ""
+          - "CLIENT CONFIGURATION:"
+          - ""
+          - "Apple Calendar/Contacts (macOS/iOS):"
+          - "  1. Settings → Calendar/Contacts → Accounts → Add Account"
+          - "  2. Select 'Add CalDAV Account' or 'Add CardDAV Account'"
+          - "  3. Server: baikal.{{ domain }}"
+          - "  4. Username: {{ baikal_user }}"
+          - "  5. Password: <baikal_pass from secrets.yml>"
+          - "  6. iOS will auto-discover calendars and contacts"
+          - ""
+          - "Android (DAVx⁵ app - recommended):"
+          - "  1. Install DAVx⁵ from F-Droid or Play Store"
+          - "  2. Add account → Login with URL and username"
+          - "  3. Base URL: https://baikal.{{ domain }}/dav.php"
+          - "  4. Username: {{ baikal_user }}"
+          - "  5. Password: <baikal_pass from secrets.yml>"
+          - "  6. Select 'Personal' calendar and 'Contacts' addressbook"
+          - ""
+          - "IMPORTANT URLS:"
+          - "  • CalDAV Principal: https://baikal.{{ domain }}/dav.php/principals/{{ baikal_user }}/"
+          - "  • Calendar: https://baikal.{{ domain }}/dav.php/calendars/{{ baikal_user }}/personal/"
+          - "  • Contacts: https://baikal.{{ domain }}/dav.php/addressbooks/{{ baikal_user }}/default/"
+          - ""
+          - "GOOGLE CALENDAR MIGRATION:"
+          - "  1. Export from Google Calendar (Settings → Import & Export)"
+          - "  2. Import ICS file to Baikal via web interface"
+          - "  3. Configure all devices to sync with Baikal"
+          - ""
+          - "ADDING MORE USERS:"
+          - "  Log in to admin panel with username 'admin' and password from secrets.yml"
+          - ""
+          - "=========================================="
+
+  handlers:
+    - name: Reload systemd user daemon and restart baikal
+      ansible.builtin.systemd:
+        name: baikal.service
+        scope: user
+        state: restarted
+        daemon_reload: true
+      become: true
+      become_user: '{{ ansible_user }}'
+      environment:
+        XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'

@@ -1,0 +1,956 @@
+---
+- name: Change Nginx Proxy Manager admin credentials and upload custom certificate
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+  tasks:
+      - name: Wait for Nginx Proxy Manager to be ready
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}'
+            method: GET
+            status_code: 200
+        register: npm_ready
+        until: npm_ready.status == 200
+        retries: 30
+        delay: 2
+
+      - name: Perform NPM initial admin setup if first_run is set
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/users'
+            method: POST
+            body_format: json
+            headers:
+                Content-Type: 'application/json'
+            body:
+                name: '{{ npm_name }}'
+                email: '{{ npm_mail }}'
+                nickname: '{{ npm_nick }}'
+                auth:
+                    type: 'password'
+                    secret: '{{ npm_pass }}'
+            status_code: 201
+            return_content: yes
+        when: first_run | default(false) | bool
+        register: npm_initial_setup
+
+      - name: Get NPM admin token with new credentials
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/tokens'
+            method: POST
+            body_format: json
+            body:
+                identity: '{{ npm_mail }}'
+                secret: '{{ npm_pass }}'
+            status_code: 200
+            return_content: true
+        register: npm_token
+
+      - name: Wait for certificate files to exist
+        ansible.builtin.wait_for:
+            path: '/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/fullchain.pem'
+            state: present
+            timeout: 300
+
+      - name: Wait for private key file to exist
+        ansible.builtin.wait_for:
+            path: '/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/privkey.pem'
+            state: present
+            timeout: 300
+
+      - name: Get existing certificates from NPM
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates'
+            method: GET
+            headers:
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            status_code: 200
+            return_content: yes
+        register: npm_certs
+
+      - name: Find certificate ID for {{ domain }}
+        ansible.builtin.set_fact:
+            npm_certificate_id: >-
+                {{
+                  (npm_certs.json
+                    | selectattr('nice_name', 'equalto', domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Create custom certificate entry in NPM (if not exists)
+        ansible.builtin.shell: |
+            curl -s -X POST "http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates" \
+              -H "Authorization: Bearer {{ npm_token.json.token }}" \
+              -F "nice_name={{ domain }}" \
+              -F "provider=other"
+        register: cert_entry
+        when: not npm_certificate_id
+
+      - name: Extract certificate ID from response (if created)
+        ansible.builtin.set_fact:
+            npm_certificate_id: '{{ (cert_entry.stdout | from_json).id }}'
+        when: not npm_certificate_id
+
+      - name: Upload certificate files to NPM entry (if created)
+        ansible.builtin.shell: |
+            curl -s -X POST "http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates/{{ npm_certificate_id }}/upload" \
+              -H "Authorization: Bearer {{ npm_token.json.token }}" \
+              -F "certificate=@/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/fullchain.pem" \
+              -F "certificate_key=@/home/{{ ansible_user }}/certbot/etc/letsencrypt/live/{{ domain }}/privkey.pem"
+        register: upload_result
+        when: cert_entry is defined
+
+      - name: Get existing access lists from NPM
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/access-lists'
+            method: GET
+            headers:
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            status_code: 200
+            return_content: yes
+        register: npm_access_lists
+
+      - name: Find access list ID for IP Tracker
+        ansible.builtin.set_fact:
+            npm_ip_tracker_access_list_id: >-
+                {{
+                  (npm_access_lists.json | default([])
+                    | selectattr('name', 'defined')
+                    | selectattr('name', 'equalto', 'IP Tracker Auth')
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Create access list for IP Tracker (if not exists)
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/access-lists'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                name: 'IP Tracker Auth'
+                satisfy_any: false
+                pass_auth: false
+                clients:
+                    - address: 'all'
+                      directive: 'allow'
+                items:
+                    - username: '{{ ip_tracker_user }}'
+                      password: '{{ ip_tracker_pass }}'
+            status_code: 201
+        register: npm_ip_tracker_access_list
+        when: not npm_ip_tracker_access_list_id
+
+      - name: Set access list ID from created list
+        ansible.builtin.set_fact:
+            npm_ip_tracker_access_list_id: '{{ npm_ip_tracker_access_list.json.id }}'
+        when: npm_ip_tracker_access_list is defined and npm_ip_tracker_access_list.json is defined
+
+      - name: Get existing proxy hosts from NPM
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: GET
+            headers:
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            status_code: 200
+            return_content: yes
+        register: npm_proxy_hosts
+
+      - name: Find proxy host ID for {{ domain }}
+        ansible.builtin.set_fact:
+            npm_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host to Nginx Proxy Manager
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - '{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.9'
+                forward_port: '3923'
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                locations:
+                    - path: /
+                      advanced_config: ''
+                      forward_scheme: 'http'
+                      forward_host: '10.101.2.9'
+                      forward_port: '3923'
+                      forward_path: '/kotiac.jpg'
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_proxy_host
+        when: not npm_proxy_host_id
+
+      - name: Find wildcard proxy host ID for *.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_wildcard_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', '*.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add wildcard proxy host to Nginx Proxy Manager
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - '*.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.9'
+                forward_port: '3923'
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                locations:
+                    - path: /
+                      advanced_config: ''
+                      forward_scheme: 'http'
+                      forward_host: '10.101.2.9'
+                      forward_port: '3923'
+                      forward_path: '/kotiac.jpg'
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_wildcard_proxy_host
+        when: not npm_wildcard_proxy_host_id
+
+      - name: Find proxy host ID for nginx.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_ui_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'nginx.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add NPM UI endpoint at nginx.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'nginx.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '127.0.0.1'
+                forward_port: 81
+                access_list_id: 0
+                caching_enabled: false # UI should not be cached
+                block_exploits: true # Enable to block common attacks
+                allow_websocket_upgrade: false # Not needed for NPM UI
+                locations:
+                    - path: /
+                      advanced_config: ''
+                      forward_scheme: 'http'
+                      forward_host: '127.0.0.1'
+                      forward_port: 81
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true # Always use HTTPS for UI
+                http2_support: true # Safe and recommended for UI
+                hsts_enabled: true # Strongly recommended for UI
+                hsts_subdomains: true # Enable only if all subdomains are HTTPS
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_ui_proxy_host
+        when: not npm_ui_proxy_host_id
+
+      - name: Find proxy host ID for files.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_files_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'files.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for files.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'files.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.9'
+                forward_port: '3923'
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: |
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_set_header X-Forwarded-Host $host;
+                meta: {}
+            status_code: 201
+        register: npm_files_proxy_host
+        when: not npm_files_proxy_host_id
+
+      - name: Find proxy host ID for wgdashboard.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_wgdashboard_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'wgdashboard.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for wgdashboard.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'wgdashboard.{{ domain }}'
+                    - 'wg.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.10.3'
+                forward_port: 10086
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: |
+                  # WGDashboard WebSocket support
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection "upgrade";
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_set_header X-Forwarded-Host $host;
+                  proxy_read_timeout 86400;
+                meta: {}
+            status_code: 201
+        register: npm_wgdashboard_proxy_host
+        when: not npm_wgdashboard_proxy_host_id
+
+      - name: Find proxy host ID for pihole.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_pihole_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'pihole.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for pihole.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'pihole.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.10.2'
+                forward_port: 80
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_pihole_proxy_host
+        when: not npm_pihole_proxy_host_id
+
+      - name: Find proxy host ID for homeassistant.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_homeassistant_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'homeassistant.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for homeassistant.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'homeassistant.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.3'
+                forward_port: 8123
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_homeassistant_proxy_host
+        when: not npm_homeassistant_proxy_host_id
+
+      - name: Find proxy host ID for ping.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_ping_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'ping.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for ping.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'ping.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.11'
+                forward_port: 80
+                access_list_id: '{{ npm_ip_tracker_access_list_id | int }}'
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: 'proxy_set_header X-Authenticated-User $remote_user;'
+                meta: {}
+            status_code: 201
+        register: npm_ping_proxy_host
+        when: not npm_ping_proxy_host_id
+
+      - name: Find proxy host ID for home.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_homepage_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'home.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for home.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'home.{{ domain }}'
+                    - 'homepage.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.6'
+                forward_port: 3000
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_homepage_proxy_host
+        when: not npm_homepage_proxy_host_id
+
+      - name: Find proxy host ID for pdf.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_stirling_pdf_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'pdf.' ~ domain)
+                    | list | first | default(
+                      npm_proxy_hosts.json | default([])
+                      | selectattr('domain_names', 'defined')
+                      | selectattr('domain_names', 'contains', 'stirling-pdf.' ~ domain)
+                      | list | first | default({})
+                    )
+                  ).id | default(None)
+                }}
+
+      - name: Update proxy host for pdf.{{ domain }} (add canonical subdomain)
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts/{{ npm_stirling_pdf_proxy_host_id }}'
+            method: PUT
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'pdf.{{ domain }}'
+                    - 'stirling-pdf.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.12'
+                forward_port: 8080
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 200
+        when: >-
+            npm_stirling_pdf_proxy_host_id and
+            not (npm_proxy_hosts.json | default([])
+              | selectattr('domain_names', 'defined')
+              | selectattr('domain_names', 'contains', 'pdf.' ~ domain)
+              | list | length > 0)
+
+      - name: Add proxy host for pdf.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'pdf.{{ domain }}'
+                    - 'stirling-pdf.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.12'
+                forward_port: 8080
+                access_list_id: 0
+                caching_enabled: true
+                block_exploits: true
+                allow_websocket_upgrade: false
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_stirling_pdf_proxy_host
+        when: not npm_stirling_pdf_proxy_host_id
+
+      - name: Find proxy host ID for ha-rpi.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_ha_rpi_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'ha-rpi.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for ha-rpi.{{ domain }} (Raspberry Pi Home Assistant)
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'ha-rpi.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.55.55.20'  # RPi host via WireGuard, not container IP
+                forward_port: 8123
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_ha_rpi_proxy_host
+        when: not npm_ha_rpi_proxy_host_id
+
+      - name: Find proxy host ID for wg-rpi.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_wg_rpi_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'wg-rpi.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for wg-rpi.{{ domain }} (Raspberry Pi WGDashboard)
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'wg-rpi.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.55.55.20'  # RPi host via WireGuard, not container IP
+                forward_port: 10086
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_wg_rpi_proxy_host
+        when: not npm_wg_rpi_proxy_host_id
+
+      - name: Find proxy host ID for baikal.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_baikal_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'baikal.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for baikal.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'baikal.{{ domain }}'
+                    - 'cal.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.8'
+                forward_port: 80
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: false
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_baikal_proxy_host
+        when: not npm_baikal_proxy_host_id
+
+      - name: Find proxy host ID for z2m.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_zigbee2mqtt_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'z2m.' ~ domain)
+                    | list | first | default(
+                      npm_proxy_hosts.json | default([])
+                      | selectattr('domain_names', 'defined')
+                      | selectattr('domain_names', 'contains', 'mqtt.' ~ domain)
+                      | list | first | default({})
+                    )
+                  ).id | default(None)
+                }}
+
+      - name: Update proxy host for z2m.{{ domain }} (add canonical subdomain)
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts/{{ npm_zigbee2mqtt_proxy_host_id }}'
+            method: PUT
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'z2m.{{ domain }}'
+                    - 'mqtt.{{ domain }}'
+                    - 'mq.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.5'
+                forward_port: 8080
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 200
+        when: >-
+            npm_zigbee2mqtt_proxy_host_id and
+            not (npm_proxy_hosts.json | default([])
+              | selectattr('domain_names', 'defined')
+              | selectattr('domain_names', 'contains', 'z2m.' ~ domain)
+              | list | length > 0)
+
+      - name: Add proxy host for z2m.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'z2m.{{ domain }}'
+                    - 'mqtt.{{ domain }}'
+                    - 'mq.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.5'
+                forward_port: 8080
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: ''
+                meta: {}
+            status_code: 201
+        register: npm_zigbee2mqtt_proxy_host
+        when: not npm_zigbee2mqtt_proxy_host_id
+
+      - name: Find proxy host ID for couchdb.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_couchdb_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'couchdb.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for couchdb.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'couchdb.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.14'
+                forward_port: 5984
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: |
+                  # CouchDB / LiveSync support
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_set_header X-Forwarded-Host $host;
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection "upgrade";
+                  client_max_body_size 100M;
+                meta: {}
+            status_code: 201
+        register: npm_couchdb_proxy_host
+        when: not npm_couchdb_proxy_host_id
+
+      - name: Find proxy host ID for vaultwarden.{{ domain }}
+        ansible.builtin.set_fact:
+            npm_vaultwarden_proxy_host_id: >-
+                {{
+                  (npm_proxy_hosts.json | default([])
+                    | selectattr('domain_names', 'defined')
+                    | selectattr('domain_names', 'contains', 'vaultwarden.' ~ domain)
+                    | list
+                    | first
+                    | default({})
+                  ).id | default(None)
+                }}
+
+      - name: Add proxy host for vaultwarden.{{ domain }}
+        ansible.builtin.uri:
+            url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+            method: POST
+            headers:
+                Content-Type: 'application/json'
+                Authorization: 'Bearer {{ npm_token.json.token }}'
+            body_format: json
+            body:
+                domain_names:
+                    - 'vaultwarden.{{ domain }}'
+                forward_scheme: 'http'
+                forward_host: '10.101.2.15'
+                forward_port: 80
+                access_list_id: 0
+                caching_enabled: false
+                block_exploits: true
+                allow_websocket_upgrade: true
+                certificate_id: '{{ npm_certificate_id }}'
+                ssl_forced: true
+                http2_support: true
+                hsts_enabled: true
+                hsts_subdomains: true
+                advanced_config: |
+                  # Vaultwarden WebSocket support
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection "upgrade";
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_set_header X-Forwarded-Host $host;
+                meta: {}
+            status_code: 201
+        register: npm_vaultwarden_proxy_host
+        when: not npm_vaultwarden_proxy_host_id

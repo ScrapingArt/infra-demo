@@ -1,0 +1,17 @@
+.ansible
+.context
+.cursor
+.DS_Store
+.env
+.env.local
+.vault_pass
+*.log
+*.retry
+inventory.ini
+secrets.yml
+CLAUDE.md
+GEMINI.md
+.github/
+CHANGELOG.md
+.claude
+docs

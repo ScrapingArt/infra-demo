@@ -1,0 +1,25 @@
+[Unit]
+Description=Homepage container
+After=network-online.target
+
+[Container]
+ContainerName=homepage
+Image=ghcr.io/gethomepage/homepage:latest
+AutoUpdate=image
+
+# Network
+Network=proxy.network
+IP=10.101.2.6
+
+Environment=PUID={{ user_uid }}
+Environment=PGID={{ user_uid }}
+Environment=HOMEPAGE_ALLOWED_HOSTS=*
+Volume=%h/homepage/config:/app/config:Z
+Volume=%h/homepage/images:/app/public/images:Z
+Volume=/run/user/{{ user_uid }}/podman/podman.sock:/var/run/docker.sock:ro,Z
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

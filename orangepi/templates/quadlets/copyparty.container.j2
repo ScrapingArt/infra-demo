@@ -1,0 +1,26 @@
+[Unit]
+Description=CopyParty container
+After=network-online.target
+
+[Container]
+ContainerName=copyparty
+Image=docker.io/copyparty/ac:latest
+AutoUpdate=image
+
+# Network
+Network=proxy.network
+IP=10.101.2.9
+
+Environment=TZ=Europe/Paris
+Environment=LD_PRELOAD=/usr/lib/libmimalloc-secure.so.2
+Environment=PYTHONUNBUFFERED=1
+Environment=XDG_CONFIG_HOME=/cfg
+Volume=%h/copyparty/config:/cfg:z
+Volume=%h/copyparty/http:/w:rw,z
+StopTimeout=15
+
+[Service]
+Restart=unless-stopped
+
+[Install]
+WantedBy=default.target

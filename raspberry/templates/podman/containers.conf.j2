@@ -1,0 +1,11 @@
+[containers]
+userns = "host"
+ipcns = "private"
+utsns = "private"
+cgroupns = "host"
+cgroups = "enabled"
+
+[engine]
+cgroup_manager = "systemd"
+events_logger = "file"
+runtime = "{{ podman_container_runtime | default('crun') }}"

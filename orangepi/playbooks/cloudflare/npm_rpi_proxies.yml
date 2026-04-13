@@ -1,0 +1,230 @@
+---
+- name: Add NPM proxy hosts for Raspberry Pi services
+  hosts: orangepi
+  become: false
+  vars_files:
+    - ../../secrets.yml
+  vars:
+    npm_url: "localhost"
+    npm_port: 81
+    wgdashboard_ip: "10.101.10.3"  # OrangePi WGDashboard container (forwards to RPi via WireGuard)
+
+  tasks:
+    - name: Get NPM admin token
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/tokens'
+        method: POST
+        body_format: json
+        body:
+          identity: '{{ npm_mail }}'
+          secret: '{{ npm_pass }}'
+        status_code: 200
+        return_content: true
+      register: npm_token
+
+    - name: Get existing certificates from NPM
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/certificates'
+        method: GET
+        headers:
+          Authorization: 'Bearer {{ npm_token.json.token }}'
+        status_code: 200
+        return_content: yes
+      register: npm_certs
+
+    - name: Find certificate ID for {{ domain }}
+      ansible.builtin.set_fact:
+        npm_certificate_id: >-
+          {{
+            (npm_certs.json
+              | selectattr('nice_name', 'equalto', domain)
+              | list
+              | first
+              | default({})
+            ).id | default(None)
+          }}
+
+    - name: Fail if certificate not found
+      ansible.builtin.fail:
+        msg: "Wildcard SSL certificate for {{ domain }} not found. Run 'make certbot' first."
+      when: npm_certificate_id is none or npm_certificate_id == ''
+
+    - name: Get existing proxy hosts from NPM
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+        method: GET
+        headers:
+          Authorization: 'Bearer {{ npm_token.json.token }}'
+        status_code: 200
+        return_content: yes
+      register: npm_proxy_hosts
+
+    - name: Find proxy host ID for ha-rpi.{{ domain }}
+      ansible.builtin.set_fact:
+        npm_ha_rpi_proxy_host_id: >-
+          {{
+            (npm_proxy_hosts.json | default([])
+              | selectattr('domain_names', 'defined')
+              | selectattr('domain_names', 'contains', 'ha-rpi.' ~ domain)
+              | list
+              | first
+              | default({})
+            ).id | default(None)
+          }}
+
+    - name: Find proxy host ID for wg-rpi.{{ domain }}
+      ansible.builtin.set_fact:
+        npm_wg_rpi_proxy_host_id: >-
+          {{
+            (npm_proxy_hosts.json | default([])
+              | selectattr('domain_names', 'defined')
+              | selectattr('domain_names', 'contains', 'wg-rpi.' ~ domain)
+              | list
+              | first
+              | default({})
+            ).id | default(None)
+          }}
+
+    - name: Add proxy host for ha-rpi.{{ domain }} (Raspberry Pi Home Assistant)
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+        method: POST
+        headers:
+          Content-Type: 'application/json'
+          Authorization: 'Bearer {{ npm_token.json.token }}'
+        body_format: json
+        body:
+          domain_names:
+            - 'ha-rpi.{{ domain }}'
+          forward_scheme: 'http'
+          forward_host: '{{ wgdashboard_ip }}'
+          forward_port: 8123
+          access_list_id: 0
+          caching_enabled: false
+          block_exploits: true
+          allow_websocket_upgrade: true
+          certificate_id: '{{ npm_certificate_id }}'
+          ssl_forced: true
+          http2_support: true
+          hsts_enabled: true
+          hsts_subdomains: true
+          advanced_config: ''
+          meta: {}
+        status_code: 201
+      register: npm_ha_rpi_proxy_host
+      when: not npm_ha_rpi_proxy_host_id
+
+    - name: Add proxy host for wg-rpi.{{ domain }} (Raspberry Pi WGDashboard)
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts'
+        method: POST
+        headers:
+          Content-Type: 'application/json'
+          Authorization: 'Bearer {{ npm_token.json.token }}'
+        body_format: json
+        body:
+          domain_names:
+            - 'wg-rpi.{{ domain }}'
+          forward_scheme: 'http'
+          forward_host: '{{ wgdashboard_ip }}'
+          forward_port: 10087
+          access_list_id: 0
+          caching_enabled: false
+          block_exploits: true
+          allow_websocket_upgrade: true
+          certificate_id: '{{ npm_certificate_id }}'
+          ssl_forced: true
+          http2_support: true
+          hsts_enabled: true
+          hsts_subdomains: true
+          advanced_config: |
+            # WGDashboard WebSocket support
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Host $host;
+            proxy_read_timeout 86400;
+          meta: {}
+        status_code: 201
+      register: npm_wg_rpi_proxy_host
+      when: not npm_wg_rpi_proxy_host_id
+
+    - name: Update proxy host for ha-rpi.{{ domain }} if exists
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts/{{ npm_ha_rpi_proxy_host_id }}'
+        method: PUT
+        headers:
+          Content-Type: 'application/json'
+          Authorization: 'Bearer {{ npm_token.json.token }}'
+        body_format: json
+        body:
+          domain_names:
+            - 'ha-rpi.{{ domain }}'
+          forward_scheme: 'http'
+          forward_host: '{{ wgdashboard_ip }}'
+          forward_port: 8123
+          access_list_id: 0
+          caching_enabled: false
+          block_exploits: true
+          allow_websocket_upgrade: true
+          certificate_id: '{{ npm_certificate_id }}'
+          ssl_forced: true
+          http2_support: true
+          hsts_enabled: true
+          hsts_subdomains: true
+          advanced_config: ''
+          meta: {}
+        status_code: 200
+      when: npm_ha_rpi_proxy_host_id
+
+    - name: Update proxy host for wg-rpi.{{ domain }} if exists
+      ansible.builtin.uri:
+        url: 'http://{{ npm_url }}:{{ npm_port }}/api/nginx/proxy-hosts/{{ npm_wg_rpi_proxy_host_id }}'
+        method: PUT
+        headers:
+          Content-Type: 'application/json'
+          Authorization: 'Bearer {{ npm_token.json.token }}'
+        body_format: json
+        body:
+          domain_names:
+            - 'wg-rpi.{{ domain }}'
+          forward_scheme: 'http'
+          forward_host: '{{ wgdashboard_ip }}'
+          forward_port: 10087
+          access_list_id: 0
+          caching_enabled: false
+          block_exploits: true
+          allow_websocket_upgrade: true
+          certificate_id: '{{ npm_certificate_id }}'
+          ssl_forced: true
+          http2_support: true
+          hsts_enabled: true
+          hsts_subdomains: true
+          advanced_config: |
+            # WGDashboard WebSocket support
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection "upgrade";
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_set_header X-Forwarded-Host $host;
+            proxy_read_timeout 86400;
+          meta: {}
+        status_code: 200
+      when: npm_wg_rpi_proxy_host_id
+
+    - name: Display proxy host configuration
+      ansible.builtin.debug:
+        msg:
+          - "================================================"
+          - "Raspberry Pi NPM Proxy Hosts"
+          - "================================================"
+          - "Home Assistant (ha-rpi.{{ domain }}):"
+          - "  Backend: {{ wgdashboard_ip }}:8123 → 10.55.55.20:8123 (via WireGuard)"
+          - "  Status: {{ 'Updated' if npm_ha_rpi_proxy_host_id else 'Created' }}"
+          - ""
+          - "WireGuard Dashboard (wg-rpi.{{ domain }}):"
+          - "  Backend: {{ wgdashboard_ip }}:10087 → 10.55.55.20:10086 (via WireGuard)"
+          - "  Status: {{ 'Updated' if npm_wg_rpi_proxy_host_id else 'Created' }}"
+          - "================================================"
+          - "Note: NPM → OrangePi WGDashboard → WireGuard → RPi"
+          - "Port forwarding via iptables in WGDashboard container"
+          - "================================================"

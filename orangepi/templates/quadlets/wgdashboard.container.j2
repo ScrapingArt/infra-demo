@@ -1,0 +1,81 @@
+[Unit]
+Description=WireGuard Dashboard (Rootless)
+After=network-online.target podman-ipam-reset.service pihole.service
+Wants=network-online.target
+Requires=podman-ipam-reset.service
+
+[Container]
+ContainerName=wgdashboard
+Image=docker.io/donaldzou/wgdashboard:latest
+AutoUpdate=image
+
+# Network Configuration
+Network=infra.network
+IP=10.101.10.3
+# DNS set to Pi-hole - this prevents wg-quick from overwriting resolv.conf
+DNS=10.101.10.2
+
+# Port Publishing
+PublishPort=10086:10086
+PublishPort=51820:51820/udp
+# RPi service forwarding ports (for NPM access via WireGuard)
+PublishPort=8123:8123
+PublishPort=10087:10087
+
+# Environment Variables
+Environment=WG_CONF_DIR=/etc/wireguard
+Environment=WG_INTERFACE_NAME=wg0
+Environment=PORT=10086
+Environment=TZ={{ timezone | default('UTC') }}
+Environment=global_remote_endpoint={{ wg_public_ip if wg_public_ip is defined else '' }}:51820
+Environment=global_dns=10.101.10.2
+Environment=wg_autostart=wg0;commercial
+
+# Sysctl to prefer IPv4 for outbound connections
+PodmanArgs=--sysctl net.ipv6.conf.all.disable_ipv6=0
+PodmanArgs=--sysctl net.ipv6.conf.default.disable_ipv6=0
+PodmanArgs=--sysctl net.ipv6.conf.eth0.disable_ipv6=1
+
+# Volumes
+Volume=/home/{{ ansible_user }}/wireguard/config:/data:Z
+Volume=/home/{{ ansible_user }}/wireguard/etc-wireguard:/etc/wireguard:Z
+
+# Capabilities for WireGuard kernel management (rootless)
+AddCapability=NET_ADMIN
+
+# Device access for tunnel interface
+AddDevice=/dev/net/tun
+
+# Security options
+SecurityLabelDisable=true
+
+[Service]
+Restart=always
+TimeoutStartSec=300
+# Use ExecStartPost to ensure interfaces are brought up *after* the container starts.
+ExecStartPost=/usr/bin/sleep 20
+ExecStartPost=-/usr/bin/podman exec wgdashboard wg-quick up wg0
+ExecStartPost=/usr/bin/sleep 10
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'wg-quick up commercial || true'
+# Ensure DNS is set to Pi-hole after wg-quick (which may overwrite resolv.conf)
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'echo "nameserver 10.101.10.2" > /etc/resolv.conf'
+# Fix asymmetric routing: commercial VPN AllowedIPs=0.0.0.0/0 overrides default route.
+# Mark WireGuard (wg0) UDP sport 51820 packets and route them via eth0 gateway (not VPN),
+# so handshake responses leave via OrangePi public IP, allowing RPi peer reconnection.
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'ip route add default via 10.101.10.1 dev eth0 table 51820 2>/dev/null; ip rule add fwmark 51820 table 51820 priority 100 2>/dev/null; iptables -t mangle -C OUTPUT -p udp --sport 51820 -j MARK --set-mark 51820 2>/dev/null || iptables -t mangle -A OUTPUT -p udp --sport 51820 -j MARK --set-mark 51820 2>/dev/null; true'
+# Per-client Pi-hole visibility: skip MASQUERADE for DNS traffic destined to Pi-hole (10.101.10.2),
+# so peer source IPs are preserved. Add return route in Pi-hole container for WireGuard subnet.
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'iptables -t nat -C POSTROUTING -o eth0 -d 10.101.10.2 -j RETURN 2>/dev/null || iptables -t nat -I POSTROUTING 1 -o eth0 -d 10.101.10.2 -j RETURN 2>/dev/null; true'
+ExecStartPost=-/usr/bin/podman exec pihole sh -c 'ip route add 10.55.55.0/24 via 10.101.10.3 2>/dev/null; true'
+# Set up socat port forwarding to Raspberry Pi services via WireGuard
+# socat listens on ports 8123 and 10087, forwards to RPi host ({{ rpi_wg_ip | default('10.55.55.20') }})
+ExecStartPost=-/usr/bin/podman exec wgdashboard apk add --no-cache socat
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'nohup socat TCP-LISTEN:8123,fork,reuseaddr TCP:{{ rpi_wg_ip | default('10.55.55.20') }}:8123 >/dev/null 2>&1 &'
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'nohup socat TCP-LISTEN:10087,fork,reuseaddr TCP:{{ rpi_wg_ip | default('10.55.55.20') }}:10086 >/dev/null 2>&1 &'
+# DNAT: redirect VPN peer traffic destined for OrangePi LAN IP:22 to host.containers.internal:22
+# Rootless Podman (pasta --no-map-gw) blocks direct TCP to {{ lan_ip | default('192.168.72.10') }} from containers,
+# but 169.254.1.2 (host.containers.internal) is always reachable via pasta.
+ExecStartPost=-/usr/bin/podman exec wgdashboard sh -c 'iptables -t nat -C PREROUTING -d {{ lan_ip | default('192.168.72.10') }} -p tcp --dport 22 -j DNAT --to-destination 169.254.1.2:22 2>/dev/null || iptables -t nat -A PREROUTING -d {{ lan_ip | default('192.168.72.10') }} -p tcp --dport 22 -j DNAT --to-destination 169.254.1.2:22'
+
+[Install]
+WantedBy=default.target

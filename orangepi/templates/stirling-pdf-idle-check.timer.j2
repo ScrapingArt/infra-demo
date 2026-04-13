@@ -1,0 +1,12 @@
+[Unit]
+Description=Stirling-PDF Idle Check Timer
+Requires=stirling-pdf-idle-check.service
+
+[Timer]
+# Run every 5 minutes
+OnBootSec=5min
+OnUnitActiveSec=5min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

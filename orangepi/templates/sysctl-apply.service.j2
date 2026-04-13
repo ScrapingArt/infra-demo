@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply sysctl settings from /etc/sysctl.conf
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/sysctl -p /etc/sysctl.conf
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

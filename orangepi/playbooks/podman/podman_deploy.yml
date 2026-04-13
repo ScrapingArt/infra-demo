@@ -1,0 +1,572 @@
+---
+- name: Deploy services with Podman Quadlets (rootless)
+  hosts: all
+  become: true
+  vars_files:
+      - ../../secrets.yml
+  tasks:
+      - name: Get UID for the user
+        ansible.builtin.command:
+            cmd: id -u {{ ansible_user }}
+        check_mode: false
+        register: user_uid_output
+        changed_when: false
+
+      - name: Set user_uid fact
+        ansible.builtin.set_fact:
+            user_uid: '{{ user_uid_output.stdout }}'
+
+      - name: Detect if connected via Cloudflare tunnel
+        ansible.builtin.set_fact:
+            via_cloudflare: "{{ ('ssh.' + domain) in (ansible_ssh_host | default('')) }}"
+        when: ansible_ssh_host is defined
+
+      - name: Configure systemd-resolved to not listen on port 53
+        ansible.builtin.lineinfile:
+            path: /etc/systemd/resolved.conf
+            regexp: '^#?DNSStubListener='
+            line: 'DNSStubListener=no'
+            state: present
+        notify: Restart systemd-resolved
+
+      - name: Ensure resolv.conf is a regular file for Pi-hole
+        ansible.builtin.file:
+            path: /etc/resolv.conf
+            state: absent
+
+      - name: Configure host to use Pi-hole for DNS resolution
+        ansible.builtin.copy:
+            dest: /etc/resolv.conf
+            content: |
+                nameserver 127.0.0.1
+                nameserver 1.1.1.1
+            mode: '0644'
+
+      - name: Ensure Podman data directories exist and are owned by {{ ansible_user }} user
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/{{ item }}'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+        loop:
+            - pihole/etc-pihole
+            - pihole/etc-dnsmasq.d
+            - nginx-proxy-manager/data
+            - nginx-proxy-manager/letsencrypt
+            - copyparty/http
+            - copyparty/config
+            - homeassistant/config
+            - ip-tracker/logs
+            - ip-tracker
+            - homepage/config
+            - homepage/images
+            - zigbee2mqtt/data
+            - mosquitto/config
+            - mosquitto/data
+            - mosquitto/log
+            - wireguard/config
+            - wireguard/etc-wireguard
+            - wireguard
+            - baikal/Specific
+            # - stirling-pdf/customFiles
+            # - stirling-pdf/trainingData
+            - scripts
+            - certbot/etc/letsencrypt
+            - certbot/var/lib/letsencrypt
+            - certbot/var/log/letsencrypt
+            - couchdb/data
+            - couchdb/config
+            - vaultwarden/data
+
+      - name: Ensure WireGuard kernel module is loaded
+        community.general.modprobe:
+            name: wireguard
+            state: present
+
+      - name: Enable IP forwarding for WireGuard VPN routing
+        ansible.posix.sysctl:
+            name: net.ipv4.ip_forward
+            value: '1'
+            state: present
+            sysctl_set: true
+            reload: true
+
+      - name: Allow rootless containers to bind to privileged ports (port 53 for Pi-hole)
+        ansible.posix.sysctl:
+            name: net.ipv4.ip_unprivileged_port_start
+            value: '53'
+            state: present
+            sysctl_set: true
+            sysctl_file: /etc/sysctl.conf
+            reload: true
+
+      - name: Verify unprivileged port setting is in sysctl.conf for persistence
+        ansible.builtin.lineinfile:
+            path: /etc/sysctl.conf
+            regexp: '^net\.ipv4\.ip_unprivileged_port_start\s*='
+            line: 'net.ipv4.ip_unprivileged_port_start=53'
+            state: present
+            create: true
+            mode: '0644'
+
+      - name: Apply sysctl settings immediately
+        ansible.builtin.command:
+            cmd: sysctl -p /etc/sysctl.conf
+        changed_when: false
+
+      - name: Create systemd service to apply sysctl at boot
+        ansible.builtin.template:
+            src: ../../templates/sysctl-apply.service.j2
+            dest: /etc/systemd/system/sysctl-apply.service
+            mode: '0644'
+        notify: Enable sysctl-apply service
+
+      - name: Detect current public IPv4 address for WireGuard
+        ansible.builtin.shell: curl -4 -s --max-time 10 https://ifconfig.me
+        register: public_ipv4_result
+        retries: 3
+        delay: 2
+        changed_when: false
+
+      - name: Set public IPv4 fact for WireGuard
+        ansible.builtin.set_fact:
+            wg_public_ip: '{{ public_ipv4_result.stdout | trim }}'
+
+      - name: Template various configuration files
+        ansible.builtin.template:
+            src: ../../templates/{{ item.src }}
+            dest: '{{ item.dest }}'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        loop:
+            - {
+                  src: 'copyparty.conf.j2',
+                  dest: '/home/{{ ansible_user }}/copyparty/config/copyparty.conf',
+              }
+            - {
+                  src: 'ip-tracker-nginx.conf.j2',
+                  dest: '/home/{{ ansible_user }}/ip-tracker/nginx.conf',
+              }
+
+      - name: Template udev rule for USB serial device ACL
+        ansible.builtin.template:
+            src: ../../templates/99-usb-serial-acl.rules.j2
+            dest: /etc/udev/rules.d/99-usb-serial-acl.rules
+            owner: root
+            group: root
+            mode: '0644'
+        notify: Reload udev rules
+
+      - name: Template WireGuard endpoint update script
+        ansible.builtin.template:
+            src: ../../templates/wg-endpoint-update.sh.j2
+            dest: '/home/{{ ansible_user }}/scripts/wg-endpoint-update.sh'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Template WireGuard testing script
+        ansible.builtin.template:
+            src: ../../templates/wg-test.sh.j2
+            dest: '/home/{{ ansible_user }}/scripts/wg-test.sh'
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Create cron job for WireGuard endpoint updates (rootless)
+        ansible.builtin.cron:
+            name: 'WireGuard endpoint auto-update'
+            minute: '*/15'
+            job: 'XDG_RUNTIME_DIR=/run/user/{{ user_uid }} /home/{{ ansible_user }}/scripts/wg-endpoint-update.sh >> /home/{{ ansible_user }}/wireguard/endpoint-update.log 2>&1'
+            user: '{{ ansible_user }}'
+            state: present
+
+      - name: Install apache2-utils for htpasswd command
+        ansible.builtin.apt:
+            name: apache2-utils
+            state: present
+            update_cache: true
+
+      - name: Generate htpasswd for IP tracker
+        ansible.builtin.command:
+            cmd: htpasswd -bc /home/{{ ansible_user }}/ip-tracker/htpasswd {{ ip_tracker_user }} {{ ip_tracker_pass }}
+        args:
+            creates: /home/{{ ansible_user }}/ip-tracker/htpasswd
+
+      - name: Template Homepage configuration files
+        ansible.builtin.template:
+            src: ../../templates/homepage/{{ item }}.j2
+            dest: /home/{{ ansible_user }}/homepage/config/{{ item }}
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        loop:
+            - settings.yaml
+            - widgets.yaml
+            - services.yaml
+            - docker.yaml
+            - bookmarks.yaml
+
+      - name: Copy custom Homepage icons
+        ansible.builtin.copy:
+            src: ../../templates/homepage/images/
+            dest: /home/{{ ansible_user }}/homepage/images/
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+      - name: Ensure podman socket is running and accessible
+        block:
+            - name: Create podman.socket.d override directory
+              ansible.builtin.file:
+                  path: '/home/{{ ansible_user }}/.config/systemd/user/podman.socket.d'
+                  state: directory
+                  owner: '{{ ansible_user }}'
+                  group: '{{ ansible_user }}'
+                  mode: '0755'
+
+            - name: Configure podman.socket to use mode 0666
+              ansible.builtin.template:
+                  src: ../../templates/podman/podman-socket-override.conf.j2
+                  dest: '/home/{{ ansible_user }}/.config/systemd/user/podman.socket.d/override.conf'
+                  owner: '{{ ansible_user }}'
+                  group: '{{ ansible_user }}'
+                  mode: '0644'
+              notify: Reload systemd user daemon
+
+            - name: Check if podman socket exists
+              ansible.builtin.stat:
+                  path: '/run/user/{{ user_uid }}/podman/podman.sock'
+              register: podman_socket
+
+            - name: Enable and start podman.socket if not running
+              ansible.builtin.systemd:
+                  name: podman.socket
+                  scope: user
+                  state: started
+                  enabled: true
+              become: true
+              become_user: '{{ ansible_user }}'
+              environment:
+                  XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+              when: not podman_socket.stat.exists or not podman_socket.stat.issock
+
+            - name: Set permissions on podman socket for container access
+              ansible.builtin.file:
+                  path: '/run/user/{{ user_uid }}/podman/podman.sock'
+                  mode: '0666'
+              when: podman_socket.stat.exists
+
+      - name: Ensure Quadlet systemd directory exists
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/.config/containers/systemd'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Ensure systemd user service directory exists
+        ansible.builtin.file:
+            path: '/home/{{ ansible_user }}/.config/systemd/user'
+            state: directory
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0755'
+
+      - name: Deploy podman-ipam-reset systemd user service
+        ansible.builtin.copy:
+            dest: '/home/{{ ansible_user }}/.config/systemd/user/podman-ipam-reset.service'
+            content: |
+                [Unit]
+                Description=Reset Podman IPAM state at session start
+                Documentation=man:podman-network(1)
+                DefaultDependencies=no
+                Before=default.target
+
+                [Service]
+                Type=oneshot
+                ExecStart=-/bin/rm -f /run/user/%U/containers/networks/ipam.db
+                RemainAfterExit=yes
+
+                [Install]
+                WantedBy=default.target
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        notify: Reload systemd user daemon
+
+      - name: Enable podman-ipam-reset service
+        ansible.builtin.systemd:
+            name: podman-ipam-reset.service
+            scope: user
+            enabled: true
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+      - name: Configure Podman to use runc as default OCI runtime
+        ansible.builtin.copy:
+            dest: '/home/{{ ansible_user }}/.config/containers/containers.conf'
+            content: |
+                [engine]
+                runtime = "/home/{{ ansible_user }}/bin/runc"
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+
+      - name: Template Quadlet network files
+        ansible.builtin.template:
+            src: ../../templates/quadlets/{{ item }}.network.j2
+            dest: /home/{{ ansible_user }}/.config/containers/systemd/{{ item }}.network
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        loop:
+            - infra
+            - proxy
+        notify:
+            - Reload systemd user daemon
+
+      - name: Template Quadlet files for services
+        ansible.builtin.template:
+            src: ../../templates/quadlets/{{ item }}.container.j2
+            dest: /home/{{ ansible_user }}/.config/containers/systemd/{{ item }}.container
+            owner: '{{ ansible_user }}'
+            group: '{{ ansible_user }}'
+            mode: '0644'
+        loop:
+            - pihole
+            - nginx-proxy-manager
+            - copyparty
+            - cloudflared
+            - homeassistant
+            - ip-tracker
+            - homepage
+            - mosquitto
+            - zigbee2mqtt
+            - wgdashboard
+            - baikal
+            - couchdb
+            - vaultwarden
+            # - stirling-pdf
+        notify:
+            - Reload systemd user daemon
+
+      - name: Flush handlers to reload systemd before creating networks
+        meta: flush_handlers
+
+      - name: Create podman networks explicitly (if they don't exist)
+        ansible.builtin.command:
+            cmd: podman network create systemd-{{ item }} --subnet 10.89.{{ '10' if item == 'infra' else '2' }}.0/24 --gateway 10.89.{{ '10' if item == 'infra' else '2' }}.1
+        loop:
+            - infra
+            - proxy
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        register: network_create
+        failed_when: network_create.rc != 0 and 'already exists' not in network_create.stderr
+        changed_when: network_create.rc == 0
+
+      - name: Enable the podman auto-update timer
+        ansible.builtin.systemd:
+            name: podman-auto-update.timer
+            scope: user
+            state: started
+            enabled: true
+        become: true
+        become_user: '{{ ansible_user }}'
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+
+      # Clear stale Podman IPAM leases before restarting services.
+      # ipam.db is ephemeral (/run) — deleting it forces a clean rebuild as
+      # each service restarts. Prevents "IP already allocated" errors caused
+      # by rapid restart loops leaving orphaned leases.
+      - name: Clear stale Podman IPAM state
+        ansible.builtin.file:
+            path: '/run/user/{{ user_uid }}/containers/networks/ipam.db'
+            state: absent
+        become: true
+        become_user: '{{ ansible_user }}'
+
+      # Restart services in dependency order
+      - name: Start core infrastructure services (Phase 1 - DNS)
+        ansible.builtin.systemd:
+            name: '{{ item }}.service'
+            scope: user
+            state: restarted
+            enabled: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        loop:
+            - pihole
+        ignore_errors: true
+        register: pihole_start
+
+      - name: Wait for Pi-hole to be ready
+        ansible.builtin.wait_for:
+            host: 10.101.10.2
+            port: 53
+            timeout: 30
+        when: pihole_start is succeeded
+        ignore_errors: true
+
+      - name: Start reverse proxy and MQTT (Phase 2)
+        ansible.builtin.systemd:
+            name: '{{ item }}.service'
+            scope: user
+            state: restarted
+            enabled: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        loop:
+            - nginx-proxy-manager
+            - mosquitto
+        ignore_errors: true
+
+      - name: Start VPN service (Phase 3)
+        ansible.builtin.systemd:
+            name: wgdashboard.service
+            scope: user
+            state: restarted
+            enabled: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        ignore_errors: true
+        register: wgdashboard_start
+
+      - name: Wait for WGDashboard to be ready after deployment
+        ansible.builtin.uri:
+            url: 'http://localhost:10086'
+            method: GET
+            status_code: 200
+        register: wgdashboard_check
+        retries: 10
+        delay: 3
+        until: wgdashboard_check.status == 200
+        ignore_errors: true
+        when: wgdashboard_start is succeeded
+
+      - name: Ensure WireGuard interfaces are up in container
+        ansible.builtin.command:
+            cmd: podman exec wgdashboard wg-quick up {{ item }}
+        loop:
+            - wg0
+        become: true
+        become_user: '{{ ansible_user }}'
+        ignore_errors: true
+        when: wgdashboard_check is succeeded
+
+      - name: Start dependent services (Phase 4b)
+        ansible.builtin.systemd:
+            name: '{{ item }}.service'
+            scope: user
+            state: restarted
+            enabled: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        loop:
+            - homeassistant
+            - zigbee2mqtt
+            - baikal
+        ignore_errors: true
+
+      - name: Start auxiliary services (Phase 5)
+        ansible.builtin.systemd:
+            name: '{{ item }}.service'
+            scope: user
+            state: restarted
+            enabled: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        loop:
+            - copyparty
+            - ip-tracker
+            - homepage
+            - couchdb
+            - vaultwarden
+            # - stirling-pdf
+        ignore_errors: true
+
+      - name: Warn about Cloudflare tunnel restart
+        ansible.builtin.debug:
+            msg: |
+                ⚠️  WARNING: You are connected via Cloudflare tunnel ({{ ansible_ssh_host }})
+                ⚠️  Restarting cloudflared will disconnect your SSH session!
+                ⚠️  Skipping cloudflared restart. To manually restart it later, run:
+                     ssh orangepi@{{ lan_ip | default("192.168.72.10") }} "systemctl --user restart cloudflared"
+        when: via_cloudflare | default(false)
+
+      - name: Restart Cloudflare tunnel (only if NOT connected via tunnel)
+        ansible.builtin.systemd:
+            name: cloudflared.service
+            scope: user
+            state: restarted
+            enabled: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        when: not (via_cloudflare | default(false))
+        ignore_errors: true
+
+      - name: Reset failed state for decommissioned service units
+        ansible.builtin.command:
+            cmd: systemctl --user reset-failed {{ item }}.service
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+        loop:
+            - multiprotocol
+            - n8n
+            - workout-cool
+            - workout-cool-db
+            - redlib
+        ignore_errors: true
+        changed_when: false
+
+  handlers:
+      - name: Restart systemd-resolved
+        ansible.builtin.systemd:
+            name: systemd-resolved
+            state: restarted
+
+      - name: Reload udev rules
+        ansible.builtin.shell:
+            cmd: udevadm control --reload-rules && udevadm trigger
+
+      - name: Enable sysctl-apply service
+        ansible.builtin.systemd:
+            name: sysctl-apply.service
+            daemon_reload: true
+            enabled: true
+            state: started
+
+      - name: Reload systemd user daemon
+        ansible.builtin.systemd:
+            scope: user
+            daemon_reload: true
+        environment:
+            XDG_RUNTIME_DIR: '/run/user/{{ user_uid }}'
+        become: true
+        become_user: '{{ ansible_user }}'
+
+      - name: Reload systemd daemon
+        ansible.builtin.systemd:
+            daemon_reload: true

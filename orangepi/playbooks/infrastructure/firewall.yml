@@ -1,0 +1,48 @@
+---
+- name: Configure Host Firewall with UFW
+  hosts: all
+  become: true
+  tasks:
+      - name: Reset UFW to default (delete all rules)
+        community.general.ufw:
+            state: reset
+
+      - name: Install UFW (Uncomplicated Firewall)
+        ansible.builtin.apt:
+            name: ufw
+            state: present
+            update_cache: true
+
+      - name: Set default firewall policies
+        community.general.ufw:
+            direction: '{{ item.direction }}'
+            policy: '{{ item.policy }}'
+        loop:
+            - { direction: 'incoming', policy: 'deny' }
+            - { direction: 'outgoing', policy: 'allow' }
+            - { direction: 'routed', policy: 'deny' }
+
+      - name: Allow essential services by name
+        community.general.ufw:
+            rule: allow
+            name: '{{ item }}'
+        loop:
+            - OpenSSH
+
+      - name: Allow specific ports for services
+        community.general.ufw:
+            rule: allow
+            port: '{{ item.port }}'
+            proto: '{{ item.proto }}'
+            # from: '192.168.72.0/24' # Restrict to internal network
+        loop:
+            - { port: '22', proto: 'tcp' } # SSH
+            - { port: '22', proto: 'udp' } # SSH
+            - { port: '80', proto: 'tcp' } # HTTP for Nginx Proxy Manager
+            - { port: '443', proto: 'tcp' } # HTTPS for Nginx Proxy Manager
+            - { port: '1883', proto: 'tcp' } # MQTT Broker (Mosquitto)
+            - { port: '51820', proto: 'udp' } # WireGuard
+
+      - name: Enable and start UFW
+        community.general.ufw:
+            state: enabled

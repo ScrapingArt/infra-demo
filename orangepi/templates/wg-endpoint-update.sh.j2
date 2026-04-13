@@ -1,0 +1,111 @@
+#!/bin/bash
+# WireGuard Endpoint Auto-Update Script
+# This script detects public IPv4 changes and updates WireGuard configuration
+# Run via cron every 15 minutes
+
+set -euo pipefail
+
+# Configuration
+STORED_IP_FILE="/home/{{ ansible_user }}/wireguard/.current_public_ip"
+LOG_FILE="/home/{{ ansible_user }}/wireguard/endpoint-update.log"
+WG_CONFIG_DIR="/home/{{ ansible_user }}/wireguard/config"
+WGDASHBOARD_URL="http://localhost:10086"
+MAX_RETRIES=3
+
+# Logging function
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"
+}
+
+# Detect current public IPv4 with fallback sources
+get_public_ip() {
+    local ip=""
+    local sources=(
+        "https://api.ipify.org"
+        "https://ifconfig.me/ip"
+        "https://icanhazip.com"
+        "https://checkip.amazonaws.com"
+    )
+    
+    for source in "${sources[@]}"; do
+        ip=$(curl -4 -s --max-time 5 "$source" 2>/dev/null | tr -d '[:space:]')
+        if [[ $ip =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+            echo "$ip"
+            return 0
+        fi
+    done
+    
+    log "ERROR: Failed to detect public IP from all sources"
+    return 1
+}
+
+# Main logic
+main() {
+    log "Starting endpoint update check..."
+    
+    # Detect current public IP
+    CURRENT_IP=$(get_public_ip) || {
+        log "ERROR: Cannot determine public IP, aborting"
+        exit 1
+    }
+    
+    log "Current public IP: $CURRENT_IP"
+    
+    # Create storage directory if it doesn't exist
+    mkdir -p "$(dirname "$STORED_IP_FILE")"
+    
+    # Check if IP has changed
+    if [ -f "$STORED_IP_FILE" ]; then
+        STORED_IP=$(cat "$STORED_IP_FILE" 2>/dev/null || echo "")
+        
+        if [ "$CURRENT_IP" == "$STORED_IP" ]; then
+            log "IP unchanged ($CURRENT_IP), no action needed"
+            exit 0
+        else
+            log "IP changed from $STORED_IP to $CURRENT_IP"
+        fi
+    else
+        log "First run or missing stored IP, initializing with $CURRENT_IP"
+    fi
+    
+    # Store new IP
+    echo "$CURRENT_IP" > "$STORED_IP_FILE"
+    
+    # Update WireGuard configuration files with new endpoint
+    if [ -d "$WG_CONFIG_DIR" ]; then
+        log "Updating WireGuard configuration files..."
+        
+        # Find all wg0.conf and peer config files
+        find "$WG_CONFIG_DIR" -type f \( -name "wg0.conf" -o -name "*.conf" \) -exec grep -l "Endpoint" {} \; | while read -r conf_file; do
+            if grep -q "Endpoint" "$conf_file"; then
+                # Update endpoint IP while preserving port (handles both filled and empty IP)
+                sed -i.bak "s/Endpoint = [^:]*:/Endpoint = $CURRENT_IP:/" "$conf_file" 2>/dev/null || true
+                log "Updated endpoint in $conf_file"
+            fi
+        done
+    fi
+    
+    # Restart WGDashboard service to apply changes (rootless)
+    log "Restarting WGDashboard service..."
+    if systemctl --user restart wgdashboard.service; then
+        log "✓ WGDashboard service restarted successfully"
+        
+        # Wait for service to be ready
+        sleep 5
+        
+        # Verify service is running
+        if systemctl --user is-active --quiet wgdashboard.service; then
+            log "✓ WGDashboard service is active"
+        else
+            log "WARNING: WGDashboard service may not be running properly"
+        fi
+    else
+        log "ERROR: Failed to restart WGDashboard service"
+        exit 1
+    fi
+    
+    log "Endpoint update completed successfully"
+}
+
+# Run main function
+main "$@"
